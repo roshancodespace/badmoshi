@@ -20,7 +20,7 @@
 
     <application
         android:label="Remote Coder"
-        android:name="${applicationName}"
+        android:name=".RemoteCoderApp"
         android:icon="@mipmap/ic_launcher">
         <activity
             android:name=".MainActivity"
@@ -44,6 +44,7 @@
         <service
             android:name=".HidKeepAliveService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="connectedDevice" />
 
         <meta-data

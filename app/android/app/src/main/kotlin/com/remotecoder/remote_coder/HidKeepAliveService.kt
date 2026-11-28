@@ -125,6 +125,10 @@ class HidKeepAliveService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep foreground service + cached FlutterEngine alive when swiped from Recents.
+    }
+
     override fun onDestroy() {
         isRunning = false
         wakeLock?.let {
