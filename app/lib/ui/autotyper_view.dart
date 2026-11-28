@@ -9,6 +9,7 @@ import '../engine/automation_runner.dart';
 import '../import/project_importer.dart';
 import '../ws/ws_client.dart';
 import 'file_tree_sheet.dart';
+import 'live_editor_page.dart';
 import 'qr_scan_sheet.dart';
 import 'widgets/github_icon.dart';
 import 'widgets/m3e_button.dart';
@@ -576,22 +577,33 @@ class _AutoTyperViewState extends State<AutoTyperView> {
                                 ],
                               ),
                             ),
-                            if (proj != null && !runner.isRunning) ...[
-                              if (proj.allFiles.length == 1)
-                                IconButton(
-                                  tooltip: 'Edit file',
-                                  icon: Icon(CupertinoIcons.pencil,
-                                      size: 18, color: cs.primary),
-                                  onPressed: () => _showSingleFileSheet(
-                                    context,
-                                    editing: proj.allFiles.first,
-                                  ),
+                            if (proj != null) ...[
+                              IconButton(
+                                tooltip: 'Inspect live editor',
+                                icon: Icon(
+                                  CupertinoIcons.chevron_left_slash_chevron_right,
+                                  size: 18,
+                                  color: cs.primary,
                                 ),
-                              Icon(
-                                CupertinoIcons.chevron_right,
-                                size: 17,
-                                color: cs.onSurfaceVariant,
+                                onPressed: () => openLiveEditor(context, state),
                               ),
+                              if (!runner.isRunning) ...[
+                                if (proj.allFiles.length == 1)
+                                  IconButton(
+                                    tooltip: 'Edit file',
+                                    icon: Icon(CupertinoIcons.pencil,
+                                        size: 18, color: cs.primary),
+                                    onPressed: () => _showSingleFileSheet(
+                                      context,
+                                      editing: proj.allFiles.first,
+                                    ),
+                                  ),
+                                Icon(
+                                  CupertinoIcons.chevron_right,
+                                  size: 17,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ],
                             ],
                           ],
                         ),
@@ -1107,6 +1119,7 @@ class _AutoTyperViewState extends State<AutoTyperView> {
                         progress: runner.totalCharsTarget > 0 ? pct : null,
                         isPaused: runner.isPaused,
                         canSkip: runner.totalFiles > 1,
+                        onOpenInspector: () => openLiveEditor(context, state),
                         onTogglePlayPause: () => runner.isPaused
                             ? runner.resume()
                             : runner.pause(),
@@ -1669,6 +1682,7 @@ class _AutomationMiniPlayer extends StatelessWidget {
   final double? progress;
   final bool isPaused;
   final bool canSkip;
+  final VoidCallback onOpenInspector;
   final VoidCallback onTogglePlayPause;
   final VoidCallback onSkip;
   final VoidCallback onStop;
@@ -1680,6 +1694,7 @@ class _AutomationMiniPlayer extends StatelessWidget {
     required this.progress,
     required this.isPaused,
     required this.canSkip,
+    required this.onOpenInspector,
     required this.onTogglePlayPause,
     required this.onSkip,
     required this.onStop,
@@ -1698,50 +1713,64 @@ class _AutomationMiniPlayer extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
         child: Row(
           children: [
-            M3eScallopedOrb(
-              size: 42,
-              progress: progress,
-              spinning: !isPaused,
-              fillColor: isPaused
-                  ? cs.surfaceContainerHighest
-                  : cs.primaryContainer,
-              progressColor: isPaused ? cs.outline : cs.primary,
-              child: Icon(
-                CupertinoIcons.chevron_left_slash_chevron_right,
-                size: 13,
-                color: isPaused ? cs.onSurfaceVariant : cs.onPrimaryContainer,
-              ),
-            ),
-            const SizedBox(width: 12),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    fileName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -0.2,
-                      color: cs.onSurface,
+              child: InkWell(
+                onTap: onOpenInspector,
+                borderRadius: BorderRadius.circular(20),
+                child: Row(
+                  children: [
+                    M3eScallopedOrb(
+                      size: 42,
+                      progress: progress,
+                      spinning: !isPaused,
+                      fillColor: isPaused
+                          ? cs.surfaceContainerHighest
+                          : cs.primaryContainer,
+                      progressColor: isPaused ? cs.outline : cs.primary,
+                      child: Icon(
+                        CupertinoIcons.chevron_left_slash_chevron_right,
+                        size: 13,
+                        color: isPaused
+                            ? cs.onSurfaceVariant
+                            : cs.onPrimaryContainer,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 1),
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                      color: cs.onSurfaceVariant,
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            fileName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.2,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures()
+                              ],
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
             const SizedBox(width: 8),

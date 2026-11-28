@@ -1,3 +1,4 @@
+import 'dart:async';
 // ignore: deprecated_member_use
 import 'package:flutter/cupertino.dart';
 import 'package:material_ui/material_ui.dart';
@@ -18,17 +19,35 @@ class _TreeFolder {
   final String path;
   final Map<String, _TreeFolder> folders = {};
   final List<ProjectFile> files = [];
+  List<_TreeFolder> sortedFolders = const [];
+  List<ProjectFile> sortedFiles = const [];
 
   _TreeFolder(this.name, this.path);
 
   int totalCount = 0;
   int selectedCount = 0;
 
-  void finalizeCounts() {
-    var total = files.length;
-    var sel = files.where((f) => f.included).length;
-    for (final sub in folders.values) {
-      sub.finalizeCounts();
+  /// Sorts children once when the tree is constructed, instead of on every build.
+  void sortAndFinalize() {
+    sortedFolders = folders.values.toList()
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    sortedFiles = List<ProjectFile>.from(files)
+      ..sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+    for (final sub in sortedFolders) {
+      sub.sortAndFinalize();
+    }
+    refreshCounts();
+  }
+
+  /// Fast O(N) integer-only count refresh when file inclusion flags change.
+  void refreshCounts() {
+    var total = sortedFiles.length;
+    var sel = 0;
+    for (final f in sortedFiles) {
+      if (f.included) sel++;
+    }
+    for (final sub in sortedFolders) {
+      sub.refreshCounts();
       total += sub.totalCount;
       sel += sub.selectedCount;
     }
@@ -51,7 +70,8 @@ class _FolderRow extends _VisibleRow {
 class _FileRow extends _VisibleRow {
   final ProjectFile file;
   final String displayName;
-  const _FileRow(super.depth, this.file, this.displayName);
+  final String extension;
+  const _FileRow(super.depth, this.file, this.displayName, this.extension);
 }
 
 _TreeFolder _buildTree(List<ProjectFile> files) {
@@ -66,7 +86,7 @@ _TreeFolder _buildTree(List<ProjectFile> files) {
     }
     node.files.add(f);
   }
-  root.finalizeCounts();
+  root.sortAndFinalize();
   return root;
 }
 
@@ -77,26 +97,24 @@ void _flattenVisible(
   bool forceExpandAll,
   List<_VisibleRow> out,
 ) {
-  final subDirs = node.folders.values.toList()
-    ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-  for (final dir in subDirs) {
+  for (final dir in node.sortedFolders) {
     final isOpen = forceExpandAll || expandedDirs.contains(dir.path);
     out.add(_FolderRow(depth, dir, isOpen));
     if (isOpen) {
       _flattenVisible(dir, depth + 1, expandedDirs, forceExpandAll, out);
     }
   }
-  final sortedFiles = List<ProjectFile>.from(node.files)
-    ..sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
-  for (final f in sortedFiles) {
+  for (final f in node.sortedFiles) {
     final slash = f.path.lastIndexOf('/');
     final name = slash == -1 ? f.path : f.path.substring(slash + 1);
-    out.add(_FileRow(depth, f, name));
+    final dot = name.lastIndexOf('.');
+    final ext = dot > 0 ? name.substring(dot + 1).toLowerCase() : '';
+    out.add(_FileRow(depth, f, name, ext));
   }
 }
 
 void _collectAllDirPaths(_TreeFolder node, Set<String> out) {
-  for (final sub in node.folders.values) {
+  for (final sub in node.sortedFolders) {
     out.add(sub.path);
     _collectAllDirPaths(sub, out);
   }
@@ -114,20 +132,90 @@ class _FileTreeScreen extends StatefulWidget {
 class _FileTreeScreenState extends State<_FileTreeScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
   final Set<String> _expanded = {};
+  Timer? _searchDebounce;
   bool _initializedExpanded = false;
   String _query = '';
+  String? _extFilter;
+
+  // Cached tree structures so 1,000+ file repos never re-parse/re-sort on every tap.
+  List<ProjectFile>? _cachedSourceFiles;
+  List<String> _cachedLowerPaths = const [];
+  List<String> _cachedExts = const [];
+  List<String> _topExtensions = const [];
+  Set<String> _allDirPaths = const {};
+  String? _cachedBuiltKey;
+  _TreeFolder? _cachedRoot;
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _ensureIndexCache(List<ProjectFile> allFiles) {
+    if (identical(_cachedSourceFiles, allFiles)) return;
+    _cachedSourceFiles = allFiles;
+    final lowers = List<String>.filled(allFiles.length, '');
+    final exts = List<String>.filled(allFiles.length, '');
+    final extCounts = <String, int>{};
+
+    for (var i = 0; i < allFiles.length; i++) {
+      final p = allFiles[i].path;
+      lowers[i] = p.toLowerCase();
+      final slash = p.lastIndexOf('/');
+      final name = slash == -1 ? p : p.substring(slash + 1);
+      final dot = name.lastIndexOf('.');
+      if (dot > 0) {
+        final ext = name.substring(dot + 1).toLowerCase();
+        exts[i] = ext;
+        extCounts[ext] = (extCounts[ext] ?? 0) + 1;
+      }
+    }
+
+    _cachedLowerPaths = lowers;
+    _cachedExts = exts;
+    final sortedExts = extCounts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    _topExtensions = sortedExts.take(6).map((e) => e.key).toList();
+
+    final fullTree = _buildTree(allFiles);
+    final dirs = <String>{};
+    _collectAllDirPaths(fullTree, dirs);
+    _allDirPaths = dirs;
+    _cachedBuiltKey = null;
+  }
+
+  _TreeFolder _getTree(List<ProjectFile> allFiles, String q, String? ext) {
+    _ensureIndexCache(allFiles);
+    final key = '${allFiles.length}|$q|${ext ?? ''}';
+    if (_cachedBuiltKey == key && _cachedRoot != null) {
+      _cachedRoot!.refreshCounts();
+      return _cachedRoot!;
+    }
+
+    final List<ProjectFile> filtered;
+    if (q.isEmpty && ext == null) {
+      filtered = allFiles;
+    } else {
+      filtered = <ProjectFile>[];
+      for (var i = 0; i < allFiles.length; i++) {
+        if (ext != null && _cachedExts[i] != ext) continue;
+        if (q.isNotEmpty && !_cachedLowerPaths[i].contains(q)) continue;
+        filtered.add(allFiles[i]);
+      }
+    }
+
+    final root = _buildTree(filtered);
+    _cachedBuiltKey = key;
+    _cachedRoot = root;
+    return root;
   }
 
   void _initExpandedIfNeeded(_TreeFolder root) {
     if (_initializedExpanded) return;
     _initializedExpanded = true;
-    // Open top-level folders that actually have active code files so junk stays collapsed.
-    for (final sub in root.folders.values) {
+    for (final sub in root.sortedFolders) {
       if (sub.selectedCount > 0) {
         _expanded.add(sub.path);
       }
@@ -149,20 +237,18 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
         }
 
         final q = _query.trim().toLowerCase();
-        final filtered = q.isEmpty
-            ? project.allFiles
-            : project.allFiles
-                .where((f) => f.path.toLowerCase().contains(q))
-                .toList();
-
-        final treeRoot = _buildTree(filtered);
+        final treeRoot = _getTree(project.allFiles, q, _extFilter);
         _initExpandedIfNeeded(treeRoot);
 
         final rows = <_VisibleRow>[];
-        _flattenVisible(treeRoot, 0, _expanded, q.isNotEmpty, rows);
+        _flattenVisible(
+          treeRoot,
+          0,
+          _expanded,
+          q.isNotEmpty || _extFilter != null,
+          rows,
+        );
 
-        final allDirs = <String>{};
-        _collectAllDirPaths(_buildTree(project.allFiles), allDirs);
         final anyExpanded = _expanded.isNotEmpty;
 
         return Scaffold(
@@ -189,7 +275,7 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
           body: Column(
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
                 child: TextField(
                   controller: _searchCtrl,
                   decoration: InputDecoration(
@@ -198,15 +284,24 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                         ? IconButton(
                             icon: const Icon(CupertinoIcons.xmark),
                             onPressed: () {
+                              _searchDebounce?.cancel();
                               _searchCtrl.clear();
                               setState(() => _query = '');
                             },
                           )
                         : null,
-                    hintText: 'Search files or folders…',
+                    hintText: 'Search ${project.allFiles.length} files…',
                     isDense: true,
                   ),
-                  onChanged: (v) => setState(() => _query = v),
+                  onChanged: (v) {
+                    _searchDebounce?.cancel();
+                    _searchDebounce = Timer(
+                      const Duration(milliseconds: 110),
+                      () {
+                        if (mounted) setState(() => _query = v);
+                      },
+                    );
+                  },
                 ),
               ),
               SizedBox(
@@ -218,14 +313,14 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                     M3eButton.tonal(
                       size: M3eButtonSize.small,
                       icon: Icons.auto_fix_high_rounded,
-                      label: 'Auto-exclude junk',
+                      label: 'Auto-exclude',
                       onPressed: () => widget.state.applyDefaultExcludes(),
                     ),
                     const SizedBox(width: 8),
                     M3eButton.outlined(
                       size: M3eButtonSize.small,
                       icon: Icons.done_all_rounded,
-                      label: 'Select all',
+                      label: 'All',
                       onPressed: () => widget.state.setAllFilesIncluded(true),
                     ),
                     const SizedBox(width: 8),
@@ -235,7 +330,7 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                       label: 'None',
                       onPressed: () => widget.state.setAllFilesIncluded(false),
                     ),
-                    if (allDirs.isNotEmpty) ...[
+                    if (_allDirPaths.isNotEmpty) ...[
                       const SizedBox(width: 8),
                       M3eButton.outlined(
                         size: M3eButtonSize.small,
@@ -247,7 +342,7 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                           if (anyExpanded) {
                             _expanded.clear();
                           } else {
-                            _expanded.addAll(allDirs);
+                            _expanded.addAll(_allDirPaths);
                           }
                         }),
                       ),
@@ -255,7 +350,38 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                   ],
                 ),
               ),
-              const SizedBox(height: 8),
+              if (_topExtensions.length > 1) ...[
+                const SizedBox(height: 6),
+                SizedBox(
+                  height: 34,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    children: [
+                      FilterChip(
+                        selected: _extFilter == null,
+                        showCheckmark: false,
+                        label: const Text('All types',
+                            style: TextStyle(fontSize: 12)),
+                        onSelected: (_) => setState(() => _extFilter = null),
+                      ),
+                      for (final ext in _topExtensions) ...[
+                        const SizedBox(width: 6),
+                        FilterChip(
+                          selected: _extFilter == ext,
+                          showCheckmark: false,
+                          label: Text('.$ext',
+                              style: const TextStyle(fontSize: 12)),
+                          onSelected: (_) => setState(() {
+                            _extFilter = _extFilter == ext ? null : ext;
+                          }),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 6),
               Expanded(
                 child: rows.isEmpty
                     ? Center(
@@ -269,14 +395,27 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                       )
                     : ListView.builder(
                         padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+                        itemExtent: 54.0,
                         itemCount: rows.length,
                         itemBuilder: (ctx, idx) {
                           final row = rows[idx];
                           return switch (row) {
                             _FolderRow(:final depth, :final folder, :final expanded) =>
                               _buildFolderTile(context, cs, depth, folder, expanded),
-                            _FileRow(:final depth, :final file, :final displayName) =>
-                              _buildFileTile(context, cs, depth, file, displayName),
+                            _FileRow(
+                              :final depth,
+                              :final file,
+                              :final displayName,
+                              :final extension,
+                            ) =>
+                              _buildFileTile(
+                                context,
+                                cs,
+                                depth,
+                                file,
+                                displayName,
+                                extension,
+                              ),
                           };
                         },
                       ),
@@ -340,17 +479,18 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
     final noneSelected = folder.selectedCount == 0;
     final bool? triValue = allSelected ? true : (noneSelected ? false : null);
     final isIgnoredDefault = defaultExcludedSegments.contains(folder.name);
+    final indent = (depth.clamp(0, 6)) * 12.0;
 
     return Padding(
-      padding: EdgeInsets.only(left: depth * 14.0, bottom: 4),
+      padding: EdgeInsets.only(left: indent, bottom: 4),
       child: Material(
         color: expanded
             ? cs.surfaceContainerLow
             : cs.surfaceContainer.withValues(alpha: 0.65),
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(16),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(16),
           onTap: () => setState(() {
             if (expanded) {
               _expanded.remove(folder.path);
@@ -359,7 +499,7 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
             }
           }),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
+            padding: const EdgeInsets.fromLTRB(8, 0, 4, 0),
             child: Row(
               children: [
                 AnimatedRotation(
@@ -368,7 +508,7 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                   curve: Curves.easeOutCubic,
                   child: Icon(
                     CupertinoIcons.chevron_right,
-                    size: 18,
+                    size: 16,
                     color: cs.onSurfaceVariant,
                   ),
                 ),
@@ -377,10 +517,10 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                   expanded
                       ? CupertinoIcons.folder_open
                       : CupertinoIcons.folder_fill,
-                  size: 20,
+                  size: 19,
                   color: !noneSelected ? cs.primary : cs.onSurfaceVariant,
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 9),
                 Expanded(
                   child: Row(
                     children: [
@@ -390,7 +530,7 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 14.5,
+                            fontSize: 14,
                             fontWeight: FontWeight.w600,
                             color: isIgnoredDefault && noneSelected
                                 ? cs.onSurfaceVariant
@@ -401,7 +541,7 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                       const SizedBox(width: 8),
                       Container(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 2),
+                            horizontal: 7, vertical: 2),
                         decoration: BoxDecoration(
                           color: !noneSelected
                               ? cs.primaryContainer
@@ -411,8 +551,9 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                         child: Text(
                           '${folder.selectedCount}/${folder.totalCount}',
                           style: TextStyle(
-                            fontSize: 11.5,
+                            fontSize: 11,
                             fontWeight: FontWeight.w600,
+                            fontFeatures: const [FontFeature.tabularFigures()],
                             color: !noneSelected
                                 ? cs.onPrimaryContainer
                                 : cs.onSurfaceVariant,
@@ -442,18 +583,20 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
     int depth,
     ProjectFile file,
     String displayName,
+    String extension,
   ) {
     final isDone = widget.state.progress.completedPaths.contains(file.path);
     final partialOffset = widget.state.progress.fileOffsets[file.path] ?? 0;
     final partialPct = !isDone && partialOffset > 0 && file.charCount > 0
         ? (partialOffset * 100 ~/ file.charCount).clamp(1, 99)
         : 0;
+    final indent = (depth.clamp(0, 6)) * 12.0 + 10.0;
 
     return Padding(
-      padding: EdgeInsets.only(left: depth * 14.0 + 14.0, bottom: 2),
+      padding: EdgeInsets.only(left: indent, bottom: 2),
       child: Material(
         color: file.included
-            ? cs.primaryContainer.withValues(alpha: 0.18)
+            ? cs.primaryContainer.withValues(alpha: 0.16)
             : Colors.transparent,
         borderRadius: BorderRadius.circular(14),
         clipBehavior: Clip.antiAlias,
@@ -474,23 +617,45 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
             );
           },
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+            padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
             child: Row(
               children: [
-                Icon(
-                  isDone
-                      ? CupertinoIcons.checkmark_circle_fill
-                      : CupertinoIcons.doc_text,
-                  size: 18,
-                  color: isDone
-                      ? cs.primary
-                      : file.included
-                          ? cs.primary
-                          : cs.onSurfaceVariant,
-                ),
-                const SizedBox(width: 10),
+                if (isDone)
+                  Icon(
+                    CupertinoIcons.checkmark_circle_fill,
+                    size: 18,
+                    color: cs.primary,
+                  )
+                else
+                  Container(
+                    width: 26,
+                    height: 20,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: file.included
+                          ? cs.primaryContainer
+                          : cs.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      extension.isEmpty
+                          ? '•'
+                          : extension.length > 3
+                              ? extension.substring(0, 3)
+                              : extension,
+                      style: TextStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w800,
+                        color: file.included
+                            ? cs.onPrimaryContainer
+                            : cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 9),
                 Expanded(
                   child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
@@ -508,8 +673,10 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                       ),
                       Text(
                         file.unmappableCount > 0
-                            ? '${file.lineCount} lines · ${file.unmappableCount} non-ASCII'
-                            : '${file.lineCount} lines',
+                            ? '${file.lineCount} ln · ${file.unmappableCount} non-ASCII'
+                            : '${file.lineCount} ln',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ],
@@ -519,7 +686,7 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                   Container(
                     margin: const EdgeInsets.only(right: 4),
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                     decoration: BoxDecoration(
                       color: cs.primaryContainer,
                       borderRadius: BorderRadius.circular(999),
