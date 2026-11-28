@@ -1,0 +1,146 @@
+{
+  "name": "remote-coder",
+  "displayName": "Remote Coder",
+  "description": "LAN WebSocket server for remote coding",
+  "version": "0.0.1",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.138.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Opens a network port and edits files."
+    }
+  },
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "remoteCoder.start",
+        "title": "Start Server",
+        "category": "Remote Coder"
+      },
+      {
+        "command": "remoteCoder.stop",
+        "title": "Stop Server",
+        "category": "Remote Coder"
+      },
+      {
+        "command": "remoteCoder.navigate",
+        "title": "Go to or Create File",
+        "category": "Remote Coder"
+      },
+      {
+        "command": "remoteCoder.copyUrl",
+        "title": "Copy Connection URL",
+        "category": "Remote Coder"
+      },
+      {
+        "command": "remoteCoder.regenerateToken",
+        "title": "Regenerate Token",
+        "category": "Remote Coder"
+      },
+      {
+        "command": "remoteCoder.showPanel",
+        "title": "Show Panel",
+        "category": "Remote Coder"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "remoteCoder.navigate",
+        "key": "ctrl+alt+j",
+        "mac": "cmd+alt+j",
+        "when": "editorFocus || !inputFocus"
+      }
+    ],
+    "configuration": {
+      "title": "Remote Coder",
+      "properties": {
+        "remoteCoder.port": {
+          "type": "number",
+          "default": 7337,
+          "description": "TCP port for the LAN WebSocket server."
+        },
+        "remoteCoder.host": {
+          "type": "string",
+          "default": "0.0.0.0",
+          "description": "Bind address for the WebSocket server."
+        },
+        "remoteCoder.autoStart": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically start the WebSocket server when VS Code finishes starting."
+        },
+        "remoteCoder.excludeGlobs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/node_modules/**",
+            "**/.git/**",
+            "**/dist/**",
+            "**/build/**",
+            "**/out/**",
+            "**/.dart_tool/**"
+          ],
+          "description": "Glob patterns excluded from the workspace file index."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "remoteCoder",
+          "title": "Remote Coder",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "remoteCoder": [
+        {
+          "type": "webview",
+          "id": "remoteCoder.panel",
+          "name": "Remote Coder"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "pnpm run build:prod",
+    "compile": "node esbuild.js",
+    "build:prod": "node esbuild.js --production",
+    "watch": "node esbuild.js --watch",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src",
+    "test": "vitest run",
+    "package": "vsce package --no-dependencies --allow-missing-repository --skip-license",
+    "release": "pnpm typecheck && pnpm test && pnpm lint && pnpm package"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.x",
+    "@types/qrcode": "^1.5.5",
+    "@types/vscode": "^1.138.0",
+    "@types/ws": "^8.5.14",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.0",
+    "eslint": "^10.5.0",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.61.1",
+    "vitest": "^3.1.1"
+  }
+}

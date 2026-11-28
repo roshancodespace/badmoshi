@@ -1,0 +1,903 @@
+import 'dart:async';
+// ignore: deprecated_member_use
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import '../app_state.dart';
+import '../core/config.dart';
+import '../core/keymap.dart';
+import '../hid/hid_bridge.dart';
+import 'qr_scan_sheet.dart';
+import 'widgets/m3e_button.dart';
+import 'widgets/m3e_button_group.dart';
+import 'widgets/m3e_dropdown.dart';
+import 'widgets/workspace_status_pill.dart';
+
+class KeyboardView extends StatefulWidget {
+  final AppState state;
+
+  const KeyboardView({super.key, required this.state});
+
+  @override
+  State<KeyboardView> createState() => _KeyboardViewState();
+}
+
+class _KeyboardViewState extends State<KeyboardView> {
+  final GlobalKey<M3eDropdownState<String>> _hostDropdownKey = GlobalKey();
+  bool _shift = false;
+  bool _ctrl = false;
+  bool _symbols = false;
+
+  void _haptic() {
+    if (widget.state.config.hapticsEnabled) {
+      HapticFeedback.lightImpact();
+    }
+  }
+
+  Future<void> _sendChar(String ch) async {
+    _haptic();
+    final stroke = charToHid(ch);
+    if (stroke == null) return;
+    var mods = stroke.modifiers;
+    if (_shift && ch.length == 1) {
+      mods |= HidModifiers.lShift;
+    }
+    if (_ctrl) {
+      mods |= HidModifiers.lCtrl;
+    }
+    await widget.state.tapHidKey(stroke.usage, modifiers: mods);
+    if (_shift || _ctrl) {
+      setState(() {
+        _shift = false;
+        _ctrl = false;
+      });
+    }
+  }
+
+  Future<void> _sendSpecial(int usage, {int extraModifiers = 0}) async {
+    _haptic();
+    var mods = extraModifiers;
+    if (_ctrl) mods |= HidModifiers.lCtrl;
+    if (_shift) mods |= HidModifiers.lShift;
+    await widget.state.tapHidKey(usage, modifiers: mods);
+    if (_shift || _ctrl) {
+      setState(() {
+        _shift = false;
+        _ctrl = false;
+      });
+    }
+  }
+
+  double _keyHeight(KeySizeOption size) {
+    switch (size) {
+      case KeySizeOption.compact:
+        return 46;
+      case KeySizeOption.comfortable:
+        return 52;
+      case KeySizeOption.large:
+        return 60;
+    }
+  }
+
+  List<DropdownMenuItem<String>> _buildHostItems(
+    BuildContext context,
+    HidStatus status,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final devices = widget.state.bondedDevices;
+    return [
+      for (final d in devices)
+        DropdownMenuItem<String>(
+          value: d.address,
+          child: Row(
+            children: [
+              Icon(
+                status.deviceAddress == d.address && status.isConnected
+                    ? Icons.bluetooth_connected_rounded
+                    : Icons.computer_rounded,
+                size: 18,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  d.name,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+      if (devices.isEmpty)
+        DropdownMenuItem<String>(
+          value: '__discoverable__',
+          child: Row(
+            children: [
+              Icon(CupertinoIcons.globe, size: 18, color: cs.primary),
+              const SizedBox(width: 10),
+              const Text('Make discoverable to pair'),
+            ],
+          ),
+        ),
+      if (status.isConnected)
+        DropdownMenuItem<String>(
+          value: '__disconnect__',
+          child: Row(
+            children: [
+              Icon(Icons.link_off_rounded, size: 18, color: cs.error),
+              const SizedBox(width: 10),
+              Text('Disconnect', style: TextStyle(color: cs.error)),
+            ],
+          ),
+        ),
+      DropdownMenuItem<String>(
+        value: '__refresh__',
+        child: Row(
+          children: [
+            Icon(CupertinoIcons.arrow_counterclockwise,
+                size: 18, color: cs.onSurfaceVariant),
+            const SizedBox(width: 10),
+            Text('Refresh paired hosts',
+                style: TextStyle(color: cs.onSurfaceVariant)),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  void _showSpoofSheet() {
+    final controller = TextEditingController(text: widget.state.config.spoofedName);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setModalState) {
+          final selectedPreset = spoofedNamePresets.contains(controller.text)
+              ? controller.text
+              : null;
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                20,
+                4,
+                20,
+                MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Keyboard name',
+                        style: Theme.of(ctx).textTheme.titleLarge),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Host OS caches Bluetooth names when paired — re-pair on PC after changing.',
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: controller,
+                      decoration: const InputDecoration(
+                        labelText: 'Device name',
+                        prefixIcon: Icon(CupertinoIcons.person),
+                      ),
+                      onChanged: (_) => setModalState(() {}),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      'Presets',
+                      style: Theme.of(ctx).textTheme.labelMedium?.copyWith(
+                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                    const SizedBox(height: 8),
+                    M3eButtonGroup<String>.single(
+                      items: [
+                        for (final p in spoofedNamePresets)
+                          M3eGroupItem(value: p, label: p),
+                      ],
+                      selected: selectedPreset,
+                      onChanged: (val) {
+                        if (val != null) {
+                          setModalState(() => controller.text = val);
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 18),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        M3eButton.text(
+                          size: M3eButtonSize.small,
+                          label: 'Cancel',
+                          onPressed: () => Navigator.pop(ctx),
+                        ),
+                        const SizedBox(width: 8),
+                        M3eButton.filled(
+                          size: M3eButtonSize.medium,
+                          icon: CupertinoIcons.checkmark_alt,
+                          label: 'Apply',
+                          onPressed: () {
+                            widget.state.setSpoofedName(controller.text);
+                            Navigator.pop(ctx);
+                          },
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final status = widget.state.hidStatus;
+    final cfg = widget.state.config;
+    final keyH = _keyHeight(cfg.keySize);
+
+    String headline;
+    String subtitle;
+    switch (status.state) {
+      case HidConnectionState.connected:
+        subtitle = 'Connected to';
+        headline = status.deviceName ?? status.deviceAddress ?? 'Host PC';
+      case HidConnectionState.connecting:
+        subtitle = 'Connecting to';
+        headline = 'Paired host…';
+      case HidConnectionState.missingPermissions:
+        subtitle = 'Permission needed';
+        headline = 'Grant Bluetooth access';
+      case HidConnectionState.bluetoothOff:
+        subtitle = 'Bluetooth is off';
+        headline = 'Turn on Bluetooth';
+      case HidConnectionState.unregistered:
+      case HidConnectionState.disconnected:
+        subtitle = 'Ready to connect';
+        headline = 'Select a paired host';
+    }
+
+    return SafeArea(
+      bottom: false,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 18, 18, 0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Calm Top Header + Live VS Code Dot
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Keyboard',
+                        style: Theme.of(context)
+                            .textTheme
+                            .headlineMedium
+                            ?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                    WorkspaceStatusPill(
+                      connected: widget.state.wsConnected,
+                      workspaceName: widget.state.mirror.workspaceName,
+                      onTap: () => showWsConnectSheet(context, widget.state),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+
+                // Top Connected-to Header Tile with anchored M3E paired-host dropdown
+                M3eDropdown<String>(
+                  key: _hostDropdownKey,
+                  value: status.isConnected ? status.deviceAddress : null,
+                  items: _buildHostItems(context, status),
+                  onOpen: () => unawaited(widget.state.refreshBondedDevices()),
+                  onChanged: (val) {
+                    if (val == null) return;
+                    if (val == '__disconnect__') {
+                      widget.state.disconnectDevice();
+                    } else if (val == '__discoverable__') {
+                      widget.state.hid.requestDiscoverable();
+                    } else if (val == '__refresh__') {
+                      unawaited(widget.state.refreshBtState());
+                    } else {
+                      widget.state.connectToDevice(val);
+                    }
+                  },
+                  triggerBuilder: (context, isOpen, toggle) => M3eMorphSurface(
+                    color: status.isConnected
+                        ? cs.primaryContainer
+                        : cs.surfaceContainerLow,
+                    restRadius: 28,
+                    pressedRadius: 16,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 18),
+                    onTap: () {
+                      if (!status.hasBtPermissions) {
+                        widget.state.hid.requestPermissions();
+                      } else if (!status.bluetoothEnabled) {
+                        widget.state.hid.requestEnableBluetooth();
+                      } else {
+                        toggle();
+                      }
+                    },
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 48,
+                          height: 48,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: status.isConnected
+                                ? cs.primary
+                                : cs.surfaceContainerHighest,
+                          ),
+                          alignment: Alignment.center,
+                          child: Icon(
+                            status.isConnected
+                                ? CupertinoIcons.link
+                                : Icons.bluetooth_rounded,
+                            size: 22,
+                            color: status.isConnected
+                                ? cs.onPrimary
+                                : cs.onSurface,
+                          ),
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                subtitle,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: status.isConnected
+                                      ? cs.onPrimaryContainer
+                                          .withValues(alpha: 0.78)
+                                      : cs.onSurfaceVariant,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                headline,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 19,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: -0.35,
+                                  color: status.isConnected
+                                      ? cs.onPrimaryContainer
+                                      : cs.onSurface,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        AnimatedRotation(
+                          turns: isOpen ? 0.5 : 0.0,
+                          duration: const Duration(milliseconds: 200),
+                          curve: Curves.easeOutCubic,
+                          child: Icon(
+                            CupertinoIcons.chevron_down,
+                            size: 20,
+                            color: status.isConnected
+                                ? cs.onPrimaryContainer
+                                : cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+
+                // Borderless Tonal Quick Action Pills
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      M3eButton.tonal(
+                        size: M3eButtonSize.small,
+                        backgroundColor: status.bluetoothEnabled
+                            ? cs.primaryContainer
+                            : cs.surfaceContainerLow,
+                        foregroundColor: status.bluetoothEnabled
+                            ? cs.onPrimaryContainer
+                            : cs.onSurfaceVariant,
+                        icon: Icons.bluetooth_rounded,
+                        label: status.bluetoothEnabled ? 'Bluetooth on' : 'Bluetooth off',
+                        onPressed: () {
+                          if (!status.hasBtPermissions) {
+                            widget.state.hid.requestPermissions();
+                          } else if (!status.bluetoothEnabled) {
+                            widget.state.hid.requestEnableBluetooth();
+                          } else {
+                            _hostDropdownKey.currentState?.toggleMenu();
+                          }
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                      M3eButton.tonal(
+                        size: M3eButtonSize.small,
+                        backgroundColor: cs.surfaceContainerLow,
+                        foregroundColor: cs.onSurface,
+                        icon: CupertinoIcons.person,
+                        label: cfg.spoofedName,
+                        onPressed: _showSpoofSheet,
+                      ),
+                      const SizedBox(width: 8),
+                      M3eButton.tonal(
+                        size: M3eButtonSize.small,
+                        backgroundColor: cs.surfaceContainerLow,
+                        foregroundColor: cs.onSurface,
+                        icon: CupertinoIcons.globe,
+                        label: 'Discoverable',
+                        onPressed: () => widget.state.hid.requestDiscoverable(),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // Clean breathing room + CapsLock alert + Shortcut bar
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 10, 18, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (status.capsLockOn)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: cs.errorContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(CupertinoIcons.exclamationmark_triangle_fill,
+                              size: 15, color: cs.onErrorContainer),
+                          const SizedBox(width: 7),
+                          Text(
+                            'Host CapsLock is ON',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onErrorContainer,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  const Spacer(),
+                  if (status.isConnected)
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          M3eButton.tonal(
+                            size: M3eButtonSize.small,
+                            backgroundColor: cs.surfaceContainerLow,
+                            foregroundColor: cs.onSurface,
+                            label: 'Esc',
+                            onPressed: () => _sendSpecial(HidSpecialKey.escape),
+                          ),
+                          const SizedBox(width: 8),
+                          M3eButton.tonal(
+                            size: M3eButtonSize.small,
+                            backgroundColor: cs.surfaceContainerLow,
+                            foregroundColor: cs.onSurface,
+                            label: 'Tab',
+                            onPressed: () => _sendSpecial(HidSpecialKey.tab),
+                          ),
+                          const SizedBox(width: 8),
+                          M3eButton.tonal(
+                            size: M3eButtonSize.small,
+                            backgroundColor: cs.surfaceContainerLow,
+                            foregroundColor: cs.onSurface,
+                            label: cfg.hostOs == HostOs.macOs ? '⌘S' : 'Ctrl+S',
+                            onPressed: () {
+                              final s = saveShortcut(cfg.hostOs);
+                              _sendSpecial(s.usage, extraModifiers: s.modifiers);
+                            },
+                          ),
+                          const SizedBox(width: 8),
+                          M3eButton.tonal(
+                            size: M3eButtonSize.small,
+                            backgroundColor: cs.surfaceContainerLow,
+                            foregroundColor: cs.onSurface,
+                            label: cfg.hostOs == HostOs.macOs
+                                ? '⌘⌥J'
+                                : 'Ctrl+Alt+J',
+                            onPressed: () {
+                              final s = navigateShortcut(cfg.hostOs);
+                              _sendSpecial(s.usage, extraModifiers: s.modifiers);
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+
+          // M3 Expressive Soft Keyboard with morphing capsule keys
+          Padding(
+            padding: const EdgeInsets.fromLTRB(6, 6, 6, 12),
+            child: _symbols
+                ? _buildSymbolsLayout(keyH)
+                : _buildQwertyLayout(keyH, cfg.shiftedHints),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQwertyLayout(double keyH, bool hints) {
+    const digits = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+    const shiftHints = ['!', '@', '#', r'$', '%', '^', '&', '*', '(', ')'];
+    const row1 = ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'];
+    const row2 = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'];
+    const row3 = ['z', 'x', 'c', 'v', 'b', 'n', 'm'];
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: List.generate(digits.length, (i) {
+            return Expanded(
+              child: _KeyCap(
+                height: keyH,
+                label: digits[i],
+                hint: hints ? shiftHints[i] : null,
+                onTap: () => _sendChar(_shift ? shiftHints[i] : digits[i]),
+              ),
+            );
+          }),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: row1
+              .map((k) => Expanded(
+                    child: _KeyCap(
+                      height: keyH,
+                      label: k.toUpperCase(),
+                      onTap: () => _sendChar(_shift ? k.toUpperCase() : k),
+                    ),
+                  ))
+              .toList(),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            ...row2.map((k) => Expanded(
+                  child: _KeyCap(
+                    height: keyH,
+                    label: k.toUpperCase(),
+                    onTap: () => _sendChar(_shift ? k.toUpperCase() : k),
+                  ),
+                )),
+            Expanded(
+              flex: 2,
+              child: _KeyCap(
+                height: keyH,
+                icon: CupertinoIcons.delete_left,
+                accent: true,
+                onTap: () => _sendSpecial(HidSpecialKey.backspace),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            Expanded(
+              child: _KeyCap(
+                height: keyH,
+                icon: _shift
+                    ? CupertinoIcons.shift_fill
+                    : CupertinoIcons.shift,
+                active: _shift,
+                accent: true,
+                onTap: () {
+                  _haptic();
+                  setState(() => _shift = !_shift);
+                },
+              ),
+            ),
+            Expanded(
+              child: _KeyCap(
+                height: keyH,
+                label: 'Ctrl',
+                fontSize: 12,
+                active: _ctrl,
+                accent: true,
+                onTap: () {
+                  _haptic();
+                  setState(() => _ctrl = !_ctrl);
+                },
+              ),
+            ),
+            ...row3.map((k) => Expanded(
+                  child: _KeyCap(
+                    height: keyH,
+                    label: k.toUpperCase(),
+                    onTap: () => _sendChar(_shift ? k.toUpperCase() : k),
+                  ),
+                )),
+            Expanded(
+              child: _KeyCap(
+                height: keyH,
+                icon: CupertinoIcons.return_icon,
+                accent: true,
+                onTap: () => _sendSpecial(HidSpecialKey.enter),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        _bottomRow(keyH),
+      ],
+    );
+  }
+
+  Widget _buildSymbolsLayout(double keyH) {
+    const s1 = ['~', '`', '!', '@', '#', r'$', '%', '^', '&', '*'];
+    const s2 = ['(', ')', '-', '_', '=', '+', '[', ']', '{', '}'];
+    const s3 = [r'\', '|', ';', ':', "'", '"', ',', '.', '/', '?'];
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _charRow(s1, keyH),
+        const SizedBox(height: 6),
+        _charRow(s2, keyH),
+        const SizedBox(height: 6),
+        _charRow(s3, keyH),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            Expanded(
+              flex: 2,
+              child: _KeyCap(
+                height: keyH,
+                label: 'Tab',
+                accent: true,
+                onTap: () => _sendSpecial(HidSpecialKey.tab),
+              ),
+            ),
+            Expanded(
+              flex: 2,
+              child: _KeyCap(
+                height: keyH,
+                label: 'Home',
+                onTap: () => _sendSpecial(HidSpecialKey.home),
+              ),
+            ),
+            Expanded(
+              flex: 2,
+              child: _KeyCap(
+                height: keyH,
+                label: 'End',
+                onTap: () => _sendSpecial(HidSpecialKey.end),
+              ),
+            ),
+            Expanded(
+              flex: 2,
+              child: _KeyCap(
+                height: keyH,
+                icon: CupertinoIcons.delete_left,
+                accent: true,
+                onTap: () => _sendSpecial(HidSpecialKey.backspace),
+              ),
+            ),
+            Expanded(
+              flex: 2,
+              child: _KeyCap(
+                height: keyH,
+                label: 'Enter',
+                accent: true,
+                onTap: () => _sendSpecial(HidSpecialKey.enter),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        _bottomRow(keyH),
+      ],
+    );
+  }
+
+  Widget _charRow(List<String> chars, double keyH) {
+    return Row(
+      children: chars
+          .map((c) => Expanded(
+                child: _KeyCap(height: keyH, label: c, onTap: () => _sendChar(c)),
+              ))
+          .toList(),
+    );
+  }
+
+  Widget _bottomRow(double keyH) {
+    return Row(
+      children: [
+        Expanded(
+          flex: 2,
+          child: _KeyCap(
+            height: keyH,
+            label: _symbols ? 'ABC' : '123',
+            accent: true,
+            onTap: () {
+              _haptic();
+              setState(() => _symbols = !_symbols);
+            },
+          ),
+        ),
+        Expanded(
+          flex: 5,
+          child: _KeyCap(
+            height: keyH,
+            label: 'Space',
+            onTap: () => _sendSpecial(HidSpecialKey.space),
+          ),
+        ),
+        Expanded(
+          child: _KeyCap(
+            height: keyH,
+            icon: CupertinoIcons.arrow_left,
+            onTap: () => _sendSpecial(HidSpecialKey.left),
+          ),
+        ),
+        Expanded(
+          child: _KeyCap(
+            height: keyH,
+            icon: CupertinoIcons.arrow_down,
+            onTap: () => _sendSpecial(HidSpecialKey.down),
+          ),
+        ),
+        Expanded(
+          child: _KeyCap(
+            height: keyH,
+            icon: CupertinoIcons.arrow_up,
+            onTap: () => _sendSpecial(HidSpecialKey.up),
+          ),
+        ),
+        Expanded(
+          child: _KeyCap(
+            height: keyH,
+            icon: CupertinoIcons.arrow_right,
+            onTap: () => _sendSpecial(HidSpecialKey.right),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _KeyCap extends StatefulWidget {
+  final double height;
+  final String? label;
+  final String? hint;
+  final double fontSize;
+  final IconData? icon;
+  final bool accent;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _KeyCap({
+    required this.height,
+    this.label,
+    this.hint,
+    this.fontSize = 16,
+    this.icon,
+    this.accent = false,
+    this.active = false,
+    required this.onTap,
+  });
+
+  @override
+  State<_KeyCap> createState() => _KeyCapState();
+}
+
+class _KeyCapState extends State<_KeyCap> {
+  static const _spring = Cubic(0.38, 1.45, 0.25, 1.0);
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final bg = widget.active
+        ? cs.primary
+        : _pressed
+            ? (widget.accent ? cs.primary : cs.primaryContainer)
+            : widget.accent
+                ? cs.primaryContainer
+                : cs.surfaceContainerHighest;
+    final fg = widget.active || (_pressed && widget.accent)
+        ? cs.onPrimary
+        : widget.accent || _pressed
+            ? cs.onPrimaryContainer
+            : cs.onSurface;
+    final radius = _pressed
+        ? 10.0
+        : widget.active
+            ? 14.0
+            : widget.height / 2;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2.5),
+      child: AnimatedScale(
+        scale: _pressed ? 0.92 : 1.0,
+        duration: const Duration(milliseconds: 120),
+        curve: _spring,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 130),
+          curve: _spring,
+          height: widget.height,
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(radius),
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(radius),
+            child: InkWell(
+              onTap: widget.onTap,
+              onHighlightChanged: (v) {
+                if (_pressed != v) setState(() => _pressed = v);
+              },
+              borderRadius: BorderRadius.circular(radius),
+              child: Center(
+                child: widget.icon != null
+                    ? Icon(widget.icon, size: 20, color: fg)
+                    : Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          if (widget.hint != null)
+                            Text(
+                              widget.hint!,
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                color: fg.withValues(alpha: 0.55),
+                                height: 1.0,
+                              ),
+                            ),
+                          Text(
+                            widget.label ?? '',
+                            maxLines: 1,
+                            overflow: TextOverflow.clip,
+                            style: TextStyle(
+                              fontSize: widget.fontSize,
+                              fontWeight: FontWeight.w500,
+                              color: fg,
+                              height: 1.15,
+                            ),
+                          ),
+                        ],
+                      ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

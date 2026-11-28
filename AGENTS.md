@@ -1,0 +1,6 @@
+- Source of truth: docs/PLAN.md (for extension/) and docs/APP_PLAN.md (for app/). Do not deviate. If something is ambiguous, pick the simplest option and log it in docs/DECISIONS.md.
+- Package managers: pnpm only in extension/; flutter pub in app/.
+- Dependencies: only those listed in PLAN section 3 (extension/) and APP_PLAN section 4 (app/). Ask before adding any other.
+- extension/src/core/ must never import 'vscode'. app/lib/core/ must never import 'package:flutter'.
+- Style: small modules, short functions, plain functions over classes, comments only for a non-obvious why.
+- Never build anything listed in PLAN section 12 or APP_PLAN section 8.

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Soft rounded keycap container -->
+    <path
+        android:fillColor="#182230"
+        android:pathData="M34,26h40c4.42,0 8,3.58 8,8v40c0,4.42 -3.58,8 -8,8H34c-4.42,0 -8,-3.58 -8,-8V34C26,29.58 29.58,26 34,26z" />
+    <!-- Minimalist >_ prompt glyph -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#89D4FF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M38,44 L48,53 L38,62" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#89D4FF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M54,62 L69,62" />
+</vector>
+
