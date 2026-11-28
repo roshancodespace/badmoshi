@@ -20,6 +20,7 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   int _tab = 0;
+  int _prevTab = 0;
   int _slideDir = 1;
   Offset? _orbOffset;
   Offset? _dragStartGlobal;
@@ -32,7 +33,7 @@ class _HomeShellState extends State<HomeShell>
     WidgetsBinding.instance.addObserver(this);
     _tabAnim = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 220),
+      duration: const Duration(milliseconds: 340),
       value: 1.0,
     );
   }
@@ -47,6 +48,7 @@ class _HomeShellState extends State<HomeShell>
   void _selectTab(int next) {
     if (next == _tab) return;
     setState(() {
+      _prevTab = _tab;
       _slideDir = next > _tab ? 1 : -1;
       _tab = next;
     });
@@ -85,17 +87,57 @@ class _HomeShellState extends State<HomeShell>
             children: [
               AnimatedBuilder(
                 animation: _tabAnim,
-                builder: (context, child) {
-                  final t = Curves.easeOutCubic.transform(_tabAnim.value);
-                  return Opacity(
-                    opacity: 0.35 + 0.65 * t,
-                    child: Transform.translate(
-                      offset: Offset((1.0 - t) * 24.0 * _slideDir, 0),
-                      child: child,
-                    ),
+                builder: (context, _) {
+                  final raw = _tabAnim.value;
+                  final slide = Curves.easeOutQuart.transform(raw);
+                  final fadeIn = Curves.easeOutCubic.transform(
+                    ((raw - 0.12) / 0.88).clamp(0.0, 1.0),
+                  );
+                  final fadeOut = 1.0 -
+                      Curves.easeInCubic.transform(
+                        (raw / 0.45).clamp(0.0, 1.0),
+                      );
+                  final animating = raw < 1.0 && _prevTab != _tab;
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      for (var i = 0; i < pages.length; i++)
+                        Builder(
+                          builder: (context) {
+                            final isCurrent = i == _tab;
+                            final isOutgoing = animating && i == _prevTab;
+                            final visible = isCurrent || isOutgoing;
+                            final dx = isCurrent
+                                ? (1.0 - slide) * 28.0 * _slideDir
+                                : isOutgoing
+                                    ? -slide * 16.0 * _slideDir
+                                    : 0.0;
+                            final opacity = isCurrent
+                                ? (animating ? fadeIn : 1.0)
+                                : isOutgoing
+                                    ? fadeOut
+                                    : 0.0;
+                            return Offstage(
+                              offstage: !visible,
+                              child: TickerMode(
+                                enabled: visible,
+                                child: IgnorePointer(
+                                  ignoring: !isCurrent,
+                                  child: Opacity(
+                                    opacity: opacity,
+                                    child: Transform.translate(
+                                      offset: Offset(dx, 0),
+                                      child: pages[i],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                    ],
                   );
                 },
-                child: IndexedStack(index: _tab, children: pages),
               ),
               if (showOrb)
                 Builder(
