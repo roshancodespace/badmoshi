@@ -143,7 +143,7 @@ class _MinimizedPlayerOrbState extends State<MinimizedPlayerOrb> {
         onTapUp: (_) => setState(() => _pressed = false),
         onTapCancel: () => setState(() => _pressed = false),
         child: M3eScallopedOrb(
-          size: 58,
+          size: 70,
           progress: widget.progress,
           spinning: !widget.isPaused,
           elevated: true,
@@ -152,11 +152,11 @@ class _MinimizedPlayerOrbState extends State<MinimizedPlayerOrb> {
           progressColor: widget.isPaused ? cs.outline : cs.primary,
           trackColor: fg.withValues(alpha: 0.14),
           child: widget.isPaused
-              ? Icon(CupertinoIcons.pause_fill, size: 15, color: fg)
+              ? Icon(CupertinoIcons.pause_fill, size: 18, color: fg)
               : Text(
                   '${widget.percent}%',
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: 13,
                     fontWeight: FontWeight.w800,
                     fontFeatures: const [FontFeature.tabularFigures()],
                     color: fg,

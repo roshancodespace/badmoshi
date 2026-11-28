@@ -17,22 +17,40 @@ class HomeShell extends StatefulWidget {
   State<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
+class _HomeShellState extends State<HomeShell>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   int _tab = 0;
+  int _slideDir = 1;
   Offset? _orbOffset;
   Offset? _dragStartGlobal;
   Offset? _dragStartOrb;
+  late final AnimationController _tabAnim;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _tabAnim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+      value: 1.0,
+    );
   }
 
   @override
   void dispose() {
+    _tabAnim.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _selectTab(int next) {
+    if (next == _tab) return;
+    setState(() {
+      _slideDir = next > _tab ? 1 : -1;
+      _tab = next;
+    });
+    _tabAnim.forward(from: 0.0);
   }
 
   @override
@@ -65,11 +83,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         return Scaffold(
           body: Stack(
             children: [
-              IndexedStack(index: _tab, children: pages),
+              AnimatedBuilder(
+                animation: _tabAnim,
+                builder: (context, child) {
+                  final t = Curves.easeOutCubic.transform(_tabAnim.value);
+                  return Opacity(
+                    opacity: 0.35 + 0.65 * t,
+                    child: Transform.translate(
+                      offset: Offset((1.0 - t) * 24.0 * _slideDir, 0),
+                      child: child,
+                    ),
+                  );
+                },
+                child: IndexedStack(index: _tab, children: pages),
+              ),
               if (showOrb)
                 Builder(
                   builder: (context) {
-                    const orbSize = 58.0;
+                    const orbSize = 70.0;
                     final size = MediaQuery.of(context).size;
                     final current = _orbOffset ??
                         Offset(size.width - orbSize - 16, size.height * 0.42);
@@ -104,7 +135,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                           progress: runner.totalCharsTarget > 0 ? pct : null,
                           percent: (pct * 100).round(),
                           isPaused: runner.isPaused,
-                          onTap: () => setState(() => _tab = 1),
+                          onTap: () => _selectTab(1),
                           onLongPress: () =>
                               runner.isPaused ? runner.resume() : runner.pause(),
                         ),
@@ -116,7 +147,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ),
           bottomNavigationBar: NavigationBar(
             selectedIndex: _tab,
-            onDestinationSelected: (idx) => setState(() => _tab = idx),
+            onDestinationSelected: _selectTab,
             destinations: const [
               NavigationDestination(
                 icon: Icon(Icons.keyboard_outlined),

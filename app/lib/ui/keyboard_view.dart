@@ -1,8 +1,10 @@
 import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+
 import '../app_state.dart';
 import '../core/config.dart';
 import '../core/keymap.dart';
@@ -27,6 +29,119 @@ class _KeyboardViewState extends State<KeyboardView> {
   bool _shift = false;
   bool _ctrl = false;
   bool _symbols = false;
+  bool _sendingQuickText = false;
+
+  Future<void> _sendQuickText(String raw) async {
+    if (_sendingQuickText || !widget.state.hidStatus.isConnected) return;
+    final clean = sanitizeTextForHid(raw);
+    if (clean.isEmpty) return;
+    setState(() => _sendingQuickText = true);
+    try {
+      for (var i = 0; i < clean.length; i++) {
+        if (!widget.state.hidStatus.isConnected) break;
+        final stroke = charToHid(clean[i]);
+        if (stroke == null) continue;
+        await widget.state.tapHidKey(stroke.usage, modifiers: stroke.modifiers);
+        await Future<void>.delayed(const Duration(milliseconds: 14));
+      }
+    } finally {
+      if (mounted) setState(() => _sendingQuickText = false);
+    }
+  }
+
+  void _showQuickSendSheet() {
+    final ctrl = TextEditingController();
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setModalState) => SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              20,
+              4,
+              20,
+              MediaQuery.of(ctx).viewInsets.bottom + 20,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Send text to PC',
+                        style: Theme.of(ctx).textTheme.titleLarge,
+                      ),
+                    ),
+                    M3eButton.tonal(
+                      size: M3eButtonSize.small,
+                      icon: CupertinoIcons.doc_on_clipboard,
+                      label: 'Paste',
+                      onPressed: () async {
+                        final clip =
+                            await Clipboard.getData(Clipboard.kTextPlain);
+                        if (clip?.text != null) {
+                          setModalState(() => ctrl.text = clip!.text!);
+                        }
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  minLines: 2,
+                  maxLines: 5,
+                  decoration: const InputDecoration(
+                    labelText: 'Text / command / snippet',
+                    hintText: 'Type or paste text to send over Bluetooth…',
+                  ),
+                  onChanged: (_) => setModalState(() {}),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    M3eButton.text(
+                      size: M3eButtonSize.small,
+                      label: 'Cancel',
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
+                    const SizedBox(width: 8),
+                    M3eButton.filled(
+                      size: M3eButtonSize.medium,
+                      icon: CupertinoIcons.paperplane_fill,
+                      label: 'Send',
+                      onPressed: ctrl.text.isEmpty
+                          ? null
+                          : () {
+                              final text = ctrl.text;
+                              Navigator.pop(ctx);
+                              unawaited(_sendQuickText(text));
+                            },
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _sendHostShortcut(String ch, {bool withShift = false}) async {
+    final stroke = charToHid(ch);
+    if (stroke == null) return;
+    final isMac = widget.state.config.hostOs == HostOs.macOs;
+    var mods = isMac ? HidModifiers.lGui : HidModifiers.lCtrl;
+    if (withShift) mods |= HidModifiers.lShift;
+    await _sendSpecial(stroke.usage, extraModifiers: mods);
+  }
 
   void _haptic() {
     if (widget.state.config.hapticsEnabled) {
@@ -98,12 +213,7 @@ class _KeyboardViewState extends State<KeyboardView> {
                 size: 18,
               ),
               const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  d.name,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
+              Expanded(child: Text(d.name, overflow: TextOverflow.ellipsis)),
             ],
           ),
         ),
@@ -133,11 +243,16 @@ class _KeyboardViewState extends State<KeyboardView> {
         value: '__refresh__',
         child: Row(
           children: [
-            Icon(CupertinoIcons.arrow_counterclockwise,
-                size: 18, color: cs.onSurfaceVariant),
+            Icon(
+              CupertinoIcons.arrow_counterclockwise,
+              size: 18,
+              color: cs.onSurfaceVariant,
+            ),
             const SizedBox(width: 10),
-            Text('Refresh paired hosts',
-                style: TextStyle(color: cs.onSurfaceVariant)),
+            Text(
+              'Refresh paired hosts',
+              style: TextStyle(color: cs.onSurfaceVariant),
+            ),
           ],
         ),
       ),
@@ -145,7 +260,9 @@ class _KeyboardViewState extends State<KeyboardView> {
   }
 
   void _showSpoofSheet() {
-    final controller = TextEditingController(text: widget.state.config.spoofedName);
+    final controller = TextEditingController(
+      text: widget.state.config.spoofedName,
+    );
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -168,8 +285,10 @@ class _KeyboardViewState extends State<KeyboardView> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Keyboard name',
-                        style: Theme.of(ctx).textTheme.titleLarge),
+                    Text(
+                      'Keyboard name',
+                      style: Theme.of(ctx).textTheme.titleLarge,
+                    ),
                     const SizedBox(height: 6),
                     Text(
                       'Host OS caches Bluetooth names when paired — re-pair on PC after changing.',
@@ -188,9 +307,9 @@ class _KeyboardViewState extends State<KeyboardView> {
                     Text(
                       'Presets',
                       style: Theme.of(ctx).textTheme.labelMedium?.copyWith(
-                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                            fontWeight: FontWeight.w700,
-                          ),
+                        color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     M3eButtonGroup<String>.single(
@@ -281,9 +400,7 @@ class _KeyboardViewState extends State<KeyboardView> {
                     Expanded(
                       child: Text(
                         'Keyboard',
-                        style: Theme.of(context)
-                            .textTheme
-                            .headlineMedium
+                        style: Theme.of(context).textTheme.headlineMedium
                             ?.copyWith(fontWeight: FontWeight.w800),
                       ),
                     ),
@@ -321,7 +438,9 @@ class _KeyboardViewState extends State<KeyboardView> {
                     restRadius: 28,
                     pressedRadius: 16,
                     padding: const EdgeInsets.symmetric(
-                        horizontal: 18, vertical: 18),
+                      horizontal: 18,
+                      vertical: 18,
+                    ),
                     onTap: () {
                       if (!status.hasBtPermissions) {
                         widget.state.hid.requestPermissions();
@@ -364,8 +483,9 @@ class _KeyboardViewState extends State<KeyboardView> {
                                   fontSize: 12.5,
                                   fontWeight: FontWeight.w500,
                                   color: status.isConnected
-                                      ? cs.onPrimaryContainer
-                                          .withValues(alpha: 0.78)
+                                      ? cs.onPrimaryContainer.withValues(
+                                          alpha: 0.78,
+                                        )
                                       : cs.onSurfaceVariant,
                                 ),
                               ),
@@ -404,144 +524,244 @@ class _KeyboardViewState extends State<KeyboardView> {
                 ),
                 const SizedBox(height: 12),
 
-                // Borderless Tonal Quick Action Pills
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      M3eButton.tonal(
-                        size: M3eButtonSize.small,
-                        backgroundColor: status.bluetoothEnabled
-                            ? cs.primaryContainer
-                            : cs.surfaceContainerLow,
-                        foregroundColor: status.bluetoothEnabled
-                            ? cs.onPrimaryContainer
-                            : cs.onSurfaceVariant,
-                        icon: Icons.bluetooth_rounded,
-                        label: status.bluetoothEnabled ? 'Bluetooth on' : 'Bluetooth off',
-                        onPressed: () {
-                          if (!status.hasBtPermissions) {
-                            widget.state.hid.requestPermissions();
-                          } else if (!status.bluetoothEnabled) {
-                            widget.state.hid.requestEnableBluetooth();
-                          } else {
-                            _hostDropdownKey.currentState?.toggleMenu();
-                          }
-                        },
+                // Cascading stacked action hierarchy (narrower than main host card)
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    FractionallySizedBox(
+                      widthFactor: 0.82,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 320),
+                        child: _QuickActionTile(
+                          icon: Icons.bluetooth_rounded,
+                          label: status.bluetoothEnabled
+                              ? 'Bluetooth on'
+                              : 'Turn on Bluetooth',
+                          active: status.bluetoothEnabled,
+                          height: 46,
+                          fontSize: 13.5,
+                          onTap: () {
+                            if (!status.hasBtPermissions) {
+                              widget.state.hid.requestPermissions();
+                            } else if (!status.bluetoothEnabled) {
+                              widget.state.hid.requestEnableBluetooth();
+                            } else {
+                              _hostDropdownKey.currentState?.toggleMenu();
+                            }
+                          },
+                        ),
                       ),
-                      const SizedBox(width: 8),
-                      M3eButton.tonal(
-                        size: M3eButtonSize.small,
-                        backgroundColor: cs.surfaceContainerLow,
-                        foregroundColor: cs.onSurface,
-                        icon: CupertinoIcons.person,
-                        label: cfg.spoofedName,
-                        onPressed: _showSpoofSheet,
+                    ),
+                    const SizedBox(height: 8),
+                    FractionallySizedBox(
+                      widthFactor: 0.64,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 250),
+                        child: _QuickActionTile(
+                          icon: CupertinoIcons.person,
+                          label: 'Name · ${cfg.spoofedName}',
+                          height: 42,
+                          fontSize: 13,
+                          onTap: _showSpoofSheet,
+                        ),
                       ),
-                      const SizedBox(width: 8),
-                      M3eButton.tonal(
-                        size: M3eButtonSize.small,
-                        backgroundColor: cs.surfaceContainerLow,
-                        foregroundColor: cs.onSurface,
-                        icon: CupertinoIcons.globe,
-                        label: 'Discoverable',
-                        onPressed: () => widget.state.hid.requestDiscoverable(),
+                    ),
+                    const SizedBox(height: 8),
+                    FractionallySizedBox(
+                      widthFactor: 0.46,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 185),
+                        child: _QuickActionTile(
+                          icon: CupertinoIcons.globe,
+                          label: 'Discoverable',
+                          height: 38,
+                          fontSize: 12.5,
+                          onTap: () => widget.state.hid.requestDiscoverable(),
+                        ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ],
             ),
           ),
 
-          // Clean breathing room + CapsLock alert + Shortcut bar
+          // Middle breathing space + CapsLock alert + Quick-send text bar
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(18, 10, 18, 8),
+              padding: const EdgeInsets.fromLTRB(18, 10, 18, 10),
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (status.capsLockOn)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 7),
-                      decoration: BoxDecoration(
-                        color: cs.errorContainer,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(CupertinoIcons.exclamationmark_triangle_fill,
-                              size: 15, color: cs.onErrorContainer),
-                          const SizedBox(width: 7),
-                          Text(
-                            'Host CapsLock is ON',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.errorContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              CupertinoIcons.exclamationmark_triangle_fill,
+                              size: 15,
                               color: cs.onErrorContainer,
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 7),
+                            Text(
+                              'Host CapsLock is ON',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: cs.onErrorContainer,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   const Spacer(),
-                  if (status.isConnected)
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          M3eButton.tonal(
-                            size: M3eButtonSize.small,
-                            backgroundColor: cs.surfaceContainerLow,
-                            foregroundColor: cs.onSurface,
-                            label: 'Esc',
-                            onPressed: () => _sendSpecial(HidSpecialKey.escape),
-                          ),
-                          const SizedBox(width: 8),
-                          M3eButton.tonal(
-                            size: M3eButtonSize.small,
-                            backgroundColor: cs.surfaceContainerLow,
-                            foregroundColor: cs.onSurface,
-                            label: 'Tab',
-                            onPressed: () => _sendSpecial(HidSpecialKey.tab),
-                          ),
-                          const SizedBox(width: 8),
-                          M3eButton.tonal(
-                            size: M3eButtonSize.small,
-                            backgroundColor: cs.surfaceContainerLow,
-                            foregroundColor: cs.onSurface,
-                            label: cfg.hostOs == HostOs.macOs ? '⌘S' : 'Ctrl+S',
-                            onPressed: () {
+                  if (status.isConnected) ...[
+                    Row(
+                      children: [
+                        for (final m in [
+                          ('Esc', () => _sendSpecial(HidSpecialKey.escape)),
+                          ('Tab', () => _sendSpecial(HidSpecialKey.tab)),
+                          (
+                            cfg.hostOs == HostOs.macOs ? '⌘S' : 'Ctrl+S',
+                            () {
                               final s = saveShortcut(cfg.hostOs);
-                              _sendSpecial(s.usage, extraModifiers: s.modifiers);
+                              _sendSpecial(
+                                s.usage,
+                                extraModifiers: s.modifiers,
+                              );
                             },
                           ),
-                          const SizedBox(width: 8),
-                          M3eButton.tonal(
-                            size: M3eButtonSize.small,
-                            backgroundColor: cs.surfaceContainerLow,
-                            foregroundColor: cs.onSurface,
-                            label: cfg.hostOs == HostOs.macOs
-                                ? '⌘⌥J'
-                                : 'Ctrl+Alt+J',
-                            onPressed: () {
-                              final s = navigateShortcut(cfg.hostOs);
-                              _sendSpecial(s.usage, extraModifiers: s.modifiers);
-                            },
+                          (
+                            cfg.hostOs == HostOs.macOs ? '⌘Z' : 'Undo',
+                            () => _sendHostShortcut('z'),
                           ),
+                        ]) ...[
+                          Expanded(
+                            child: M3eButton.tonal(
+                              size: M3eButtonSize.small,
+                              backgroundColor: cs.surfaceContainerLow,
+                              foregroundColor: cs.onSurface,
+                              label: m.$1,
+                              onPressed: m.$2,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
                         ],
-                      ),
+                        M3eDropdown<String>(
+                          value: null,
+                          isExpanded: false,
+                          onChanged: (action) {
+                            switch (action) {
+                              case 'send_text':
+                                _showQuickSendSheet();
+                              case 'redo':
+                                _sendHostShortcut(
+                                  cfg.hostOs == HostOs.macOs ? 'z' : 'y',
+                                  withShift: cfg.hostOs == HostOs.macOs,
+                                );
+                              case 'copy':
+                                _sendHostShortcut('c');
+                              case 'paste':
+                                _sendHostShortcut('v');
+                              case 'all':
+                                _sendHostShortcut('a');
+                              case 'comment':
+                                _sendHostShortcut('/');
+                              case 'nav':
+                                final s = navigateShortcut(cfg.hostOs);
+                                _sendSpecial(s.usage,
+                                    extraModifiers: s.modifiers);
+                              case 'del':
+                                _sendSpecial(HidSpecialKey.delete);
+                            }
+                          },
+                          items: [
+                            const DropdownMenuItem(
+                              value: 'send_text',
+                              child: Text('Send text / paste…'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'redo',
+                              child: Text(cfg.hostOs == HostOs.macOs
+                                  ? 'Redo (⌘⇧Z)'
+                                  : 'Redo (Ctrl+Y)'),
+                            ),
+                            const DropdownMenuItem(
+                              value: 'copy',
+                              child: Text('Copy'),
+                            ),
+                            const DropdownMenuItem(
+                              value: 'paste',
+                              child: Text('Paste'),
+                            ),
+                            const DropdownMenuItem(
+                              value: 'all',
+                              child: Text('Select All'),
+                            ),
+                            const DropdownMenuItem(
+                              value: 'comment',
+                              child: Text('Toggle Comment'),
+                            ),
+                            const DropdownMenuItem(
+                              value: 'nav',
+                              child: Text('Quick Open'),
+                            ),
+                            const DropdownMenuItem(
+                              value: 'del',
+                              child: Text('Forward Delete'),
+                            ),
+                          ],
+                          triggerBuilder: (context, isOpen, toggle) => Material(
+                            color: isOpen
+                                ? cs.primaryContainer
+                                : cs.surfaceContainerLow,
+                            borderRadius: BorderRadius.circular(isOpen ? 12 : 18),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              onTap: toggle,
+                              child: SizedBox(
+                                height: 36,
+                                width: 42,
+                                child: Icon(
+                                  Icons.more_horiz_rounded,
+                                  size: 18,
+                                  color: isOpen
+                                      ? cs.onPrimaryContainer
+                                      : cs.onSurface,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
+                  ],
                 ],
               ),
             ),
           ),
 
-          // M3 Expressive Soft Keyboard with morphing capsule keys
-          Padding(
-            padding: const EdgeInsets.fromLTRB(6, 6, 6, 12),
+          // Full-bleed rounded keyboard container (keyboard keys only)
+          Container(
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerLow,
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(28),
+              ),
+            ),
+            padding: const EdgeInsets.fromLTRB(8, 10, 8, 12),
             child: _symbols
                 ? _buildSymbolsLayout(keyH)
                 : _buildQwertyLayout(keyH, cfg.shiftedHints),
@@ -576,25 +796,29 @@ class _KeyboardViewState extends State<KeyboardView> {
         const SizedBox(height: 6),
         Row(
           children: row1
-              .map((k) => Expanded(
-                    child: _KeyCap(
-                      height: keyH,
-                      label: k.toUpperCase(),
-                      onTap: () => _sendChar(_shift ? k.toUpperCase() : k),
-                    ),
-                  ))
-              .toList(),
-        ),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            ...row2.map((k) => Expanded(
+              .map(
+                (k) => Expanded(
                   child: _KeyCap(
                     height: keyH,
                     label: k.toUpperCase(),
                     onTap: () => _sendChar(_shift ? k.toUpperCase() : k),
                   ),
-                )),
+                ),
+              )
+              .toList(),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            ...row2.map(
+              (k) => Expanded(
+                child: _KeyCap(
+                  height: keyH,
+                  label: k.toUpperCase(),
+                  onTap: () => _sendChar(_shift ? k.toUpperCase() : k),
+                ),
+              ),
+            ),
             Expanded(
               flex: 2,
               child: _KeyCap(
@@ -612,9 +836,7 @@ class _KeyboardViewState extends State<KeyboardView> {
             Expanded(
               child: _KeyCap(
                 height: keyH,
-                icon: _shift
-                    ? CupertinoIcons.shift_fill
-                    : CupertinoIcons.shift,
+                icon: _shift ? CupertinoIcons.shift_fill : CupertinoIcons.shift,
                 active: _shift,
                 accent: true,
                 onTap: () {
@@ -636,13 +858,15 @@ class _KeyboardViewState extends State<KeyboardView> {
                 },
               ),
             ),
-            ...row3.map((k) => Expanded(
-                  child: _KeyCap(
-                    height: keyH,
-                    label: k.toUpperCase(),
-                    onTap: () => _sendChar(_shift ? k.toUpperCase() : k),
-                  ),
-                )),
+            ...row3.map(
+              (k) => Expanded(
+                child: _KeyCap(
+                  height: keyH,
+                  label: k.toUpperCase(),
+                  onTap: () => _sendChar(_shift ? k.toUpperCase() : k),
+                ),
+              ),
+            ),
             Expanded(
               child: _KeyCap(
                 height: keyH,
@@ -729,9 +953,11 @@ class _KeyboardViewState extends State<KeyboardView> {
   Widget _charRow(List<String> chars, double keyH) {
     return Row(
       children: chars
-          .map((c) => Expanded(
-                child: _KeyCap(height: keyH, label: c, onTap: () => _sendChar(c)),
-              ))
+          .map(
+            (c) => Expanded(
+              child: _KeyCap(height: keyH, label: c, onTap: () => _sendChar(c)),
+            ),
+          )
           .toList(),
     );
   }
@@ -792,6 +1018,89 @@ class _KeyboardViewState extends State<KeyboardView> {
   }
 }
 
+class _QuickActionTile extends StatefulWidget {
+  final IconData icon;
+  final String label;
+  final bool active;
+  final double height;
+  final double fontSize;
+  final VoidCallback onTap;
+
+  const _QuickActionTile({
+    required this.icon,
+    required this.label,
+    this.active = false,
+    this.height = 42,
+    this.fontSize = 13,
+    required this.onTap,
+  });
+
+  @override
+  State<_QuickActionTile> createState() => _QuickActionTileState();
+}
+
+class _QuickActionTileState extends State<_QuickActionTile> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final bg = widget.active ? cs.primaryContainer : cs.surfaceContainerLow;
+    final fg = widget.active ? cs.onPrimaryContainer : cs.onSurface;
+    final radius = _pressed ? 12.0 : widget.height / 2;
+
+    return AnimatedScale(
+      scale: _pressed ? 0.97 : 1.0,
+      duration: const Duration(milliseconds: 160),
+      curve: const Cubic(0.38, 1.45, 0.25, 1.0),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        curve: const Cubic(0.38, 1.45, 0.25, 1.0),
+        height: widget.height,
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(radius),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(radius),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: widget.onTap,
+            onHighlightChanged: (v) {
+              if (_pressed != v) setState(() => _pressed = v);
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.start,
+                children: [
+                  Icon(widget.icon, size: 16, color: fg),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      widget.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: widget.fontSize,
+                        fontWeight: widget.active
+                            ? FontWeight.w700
+                            : FontWeight.w600,
+                        color: fg,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _KeyCap extends StatefulWidget {
   final double height;
   final String? label;
@@ -827,20 +1136,20 @@ class _KeyCapState extends State<_KeyCap> {
     final bg = widget.active
         ? cs.primary
         : _pressed
-            ? (widget.accent ? cs.primary : cs.primaryContainer)
-            : widget.accent
-                ? cs.primaryContainer
-                : cs.surfaceContainerHighest;
+        ? (widget.accent ? cs.primary : cs.primaryContainer)
+        : widget.accent
+        ? cs.primaryContainer
+        : cs.surfaceContainerHighest;
     final fg = widget.active || (_pressed && widget.accent)
         ? cs.onPrimary
         : widget.accent || _pressed
-            ? cs.onPrimaryContainer
-            : cs.onSurface;
+        ? cs.onPrimaryContainer
+        : cs.onSurface;
     final radius = _pressed
         ? 10.0
         : widget.active
-            ? 14.0
-            : widget.height / 2;
+        ? 14.0
+        : widget.height / 2;
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 2.5),
