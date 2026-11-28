@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../ai/ai_client.dart';
+import '../core/ai_models.dart';
 import '../core/config.dart';
 import '../core/editor_mirror.dart';
+import '../core/keymap.dart';
 import '../core/session_bundle.dart';
 import '../core/zip_filter.dart';
 import '../engine/automation_runner.dart';
@@ -28,6 +31,7 @@ class AppState extends ChangeNotifier {
 
   final HidBridge hid = HidBridge();
   final EditorMirror mirror = EditorMirror();
+  final AiClient _ai = AiClient();
   late final WsClient ws = WsClient(mirror: mirror, onChanged: notifyListeners);
   late final AutomationRunner runner = AutomationRunner(
     hid: hid,
@@ -36,6 +40,7 @@ class AppState extends ChangeNotifier {
     getConfig: () => _config,
     isHidConnected: () => _hidStatus.isConnected,
     onProgressChanged: _persistProgress,
+    onRequestExtendQueue: _autoExtendFromRunner,
   )..addListener(notifyListeners);
 
   AppConfig _config = const AppConfig();
@@ -44,6 +49,7 @@ class AppState extends ChangeNotifier {
   ImportedProject? _project;
   AutomationProgress _progress = const AutomationProgress();
   bool _importing = false;
+  bool _aiBusy = false;
   String? _importError;
   bool _autoConnectAttempted = false;
   DateTime _lastBgBtReconnect = DateTime.fromMillisecondsSinceEpoch(0);
@@ -55,6 +61,7 @@ class AppState extends ChangeNotifier {
   ImportedProject? get project => _project;
   AutomationProgress get progress => _progress;
   bool get importing => _importing;
+  bool get aiBusy => _aiBusy;
   String? get importError => _importError;
 
   bool get wsConnected => ws.isConnected;
@@ -459,6 +466,152 @@ class AppState extends ChangeNotifier {
       rethrow;
     } finally {
       _importing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String> generateProjectWithAi({
+    required String topic,
+    required AiProjectSize size,
+  }) async {
+    _aiBusy = true;
+    _importError = null;
+    notifyListeners();
+    try {
+      final res = await _ai.generateProject(
+        config: _config,
+        topic: topic,
+        size: size,
+      );
+      _project = ImportedProject(
+        label: res.data.name,
+        result: ZipImportResult(
+          files: res.data.files,
+          skippedBinaryCount: 0,
+          excludedByDefaultCount: 0,
+        ),
+      );
+      _progress = const AutomationProgress();
+      await _persistProject();
+      await resetSavedProgress();
+      if (size == AiProjectSize.marathon && !_config.autoExtendQueue) {
+        await updateConfig(_config.copyWith(autoExtendQueue: true));
+      }
+      return '${res.data.files.length} files via ${res.provider.name} (#${res.keyIndex})';
+    } catch (e) {
+      _importError = e.toString().replaceFirst('Exception: ', '');
+      rethrow;
+    } finally {
+      _aiBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<int> extendProjectWithAi({String? hint}) async {
+    final proj = _project;
+    if (proj == null) return 0;
+    _aiBusy = true;
+    _importError = null;
+    notifyListeners();
+    try {
+      final added = await _appendAiNextFeature(proj, hint: hint);
+      return added.length;
+    } catch (e) {
+      _importError = e.toString().replaceFirst('Exception: ', '');
+      rethrow;
+    } finally {
+      _aiBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<List<ProjectFile>> _autoExtendFromRunner() async {
+    final proj = _project;
+    if (proj == null) return const [];
+    return _appendAiNextFeature(proj);
+  }
+
+  Future<List<ProjectFile>> _appendAiNextFeature(
+    ImportedProject proj, {
+    String? hint,
+  }) async {
+    final existingPaths = proj.allFiles.map((f) => f.path).toList();
+    final res = await _ai.generateNextFeature(
+      config: _config,
+      projectName: proj.label,
+      existingPaths: existingPaths,
+      hint: hint,
+    );
+    final seen = existingPaths.toSet();
+    final added = res.data.files.where((f) => seen.add(f.path)).toList();
+    if (added.isEmpty) return const [];
+
+    final merged = [...proj.allFiles, ...added];
+    _project = ImportedProject(
+      label: proj.label,
+      result: ZipImportResult(
+        files: merged,
+        skippedBinaryCount: proj.result.skippedBinaryCount,
+        excludedByDefaultCount: proj.result.excludedByDefaultCount,
+      ),
+    );
+    await _persistProject();
+    if (runner.isRunning) {
+      runner.appendActiveFiles(added);
+    } else {
+      runner.restoreProgress(_progress, _project!.selectedFiles);
+    }
+    notifyListeners();
+    return added;
+  }
+
+  Future<String> continueOpenFileWithAi({String? instruction}) async {
+    final active = mirror.active;
+    if (active == null || active.path.isEmpty) {
+      throw StateError('No active file open in VS Code.');
+    }
+    _aiBusy = true;
+    _importError = null;
+    notifyListeners();
+    try {
+      final rawContent = (active.content ?? '').replaceAll('\r\n', '\n');
+      final cursor = active.cursorOffset.clamp(0, rawContent.length);
+      final before = rawContent.substring(0, cursor);
+      final after = rawContent.substring(cursor);
+
+      final res = await _ai.continueOpenFile(
+        config: _config,
+        filePath: active.path,
+        contentUpToCursor: before,
+        instruction: instruction,
+      );
+
+      final sep = before.isEmpty || before.endsWith('\n') ? '' : '\n';
+      final combined = '$before$sep${res.data}$after';
+      final relPath = active.path.replaceAll('\\', '/');
+      final file = ProjectFile(
+        path: relPath,
+        content: combined,
+        unmappableCount: countUnmappableChars(combined),
+        included: true,
+      );
+      _project = ImportedProject(
+        label: relPath.split('/').last,
+        result: ZipImportResult(
+          files: [file],
+          skippedBinaryCount: 0,
+          excludedByDefaultCount: 0,
+        ),
+      );
+      _progress = const AutomationProgress();
+      await _persistProject();
+      await resetSavedProgress();
+      return '${res.provider.name} (#${res.keyIndex})';
+    } catch (e) {
+      _importError = e.toString().replaceFirst('Exception: ', '');
+      rethrow;
+    } finally {
+      _aiBusy = false;
       notifyListeners();
     }
   }

@@ -8,7 +8,9 @@ import '../core/zip_filter.dart';
 import '../engine/automation_runner.dart';
 import '../import/project_importer.dart';
 import '../ws/ws_client.dart';
+import 'ai_studio_sheet.dart';
 import 'file_tree_sheet.dart';
+import 'github_import_sheet.dart';
 import 'live_editor_page.dart';
 import 'qr_scan_sheet.dart';
 import 'widgets/github_icon.dart';
@@ -52,32 +54,7 @@ class _AutoTyperViewState extends State<AutoTyperView> {
   }
 
   void _promptGitHub(BuildContext context) {
-    final controller = TextEditingController();
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('GitHub repository'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(
-            labelText: 'Repository URL',
-            hintText: 'https://github.com/owner/repo',
-          ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () {
-              final url = controller.text;
-              Navigator.pop(ctx);
-              widget.state.fetchGitHubRepo(url);
-            },
-            child: const Text('Import'),
-          ),
-        ],
-      ),
-    );
+    showGitHubImportSheet(context, widget.state);
   }
 
   void _promptCustomLimit(BuildContext context) {
@@ -620,7 +597,7 @@ class _AutoTyperViewState extends State<AutoTyperView> {
                           ),
                         ),
                       ],
-                      if (state.importing) ...[
+                      if (state.importing || state.aiBusy) ...[
                         const SizedBox(height: 12),
                         ClipRRect(
                           borderRadius: BorderRadius.circular(999),
@@ -667,6 +644,40 @@ class _AutoTyperViewState extends State<AutoTyperView> {
                                 ? null
                                 : () => _showSingleFileSheet(context),
                           ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          M3eButton.tonal(
+                            size: M3eButtonSize.small,
+                            icon: CupertinoIcons.sparkles,
+                            label: 'AI Project',
+                            onPressed:
+                                state.aiBusy || state.importing || runner.isRunning
+                                    ? null
+                                    : () => showAiProjectSheet(context, state),
+                          ),
+                          if (proj != null)
+                            M3eButton.outlined(
+                              size: M3eButtonSize.small,
+                              icon: CupertinoIcons.plus_circle,
+                              label: 'Next feature',
+                              onPressed: state.aiBusy
+                                  ? null
+                                  : () => showNextFeatureSheet(context, state),
+                            ),
+                          if (state.wsConnected && state.mirror.active != null)
+                            M3eButton.outlined(
+                              size: M3eButtonSize.small,
+                              icon: CupertinoIcons.wand_stars,
+                              label: 'Continue file',
+                              onPressed: state.aiBusy || runner.isRunning
+                                  ? null
+                                  : () => showAiContinueSheet(context, state),
+                            ),
                         ],
                       ),
                       if (proj != null && !runner.isRunning) ...[

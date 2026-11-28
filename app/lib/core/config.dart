@@ -1,3 +1,4 @@
+import 'ai_models.dart';
 import 'keymap.dart';
 
 enum KeySizeOption { compact, comfortable, large }
@@ -153,6 +154,13 @@ class AppConfig {
   final bool shiftedHints;
   final bool notifySoundEnabled;
   final KeySizeOption keySize;
+  final AiProvider aiProvider;
+  final String geminiApiKeys;
+  final String groqApiKeys;
+  final String geminiModel;
+  final String groqModel;
+  final bool autoExtendQueue;
+  final bool falseStartsEnabled;
 
   const AppConfig({
     this.humanizeEnabled = true,
@@ -190,6 +198,13 @@ class AppConfig {
     this.shiftedHints = true,
     this.notifySoundEnabled = true,
     this.keySize = KeySizeOption.comfortable,
+    this.aiProvider = AiProvider.gemini,
+    this.geminiApiKeys = '',
+    this.groqApiKeys = '',
+    this.geminiModel = 'gemini-3.8-flash-lite',
+    this.groqModel = 'llama-3.3-70b-versatile',
+    this.autoExtendQueue = false,
+    this.falseStartsEnabled = false,
   });
 
   String? matchingPresetName() {
@@ -266,6 +281,13 @@ class AppConfig {
     bool? shiftedHints,
     bool? notifySoundEnabled,
     KeySizeOption? keySize,
+    AiProvider? aiProvider,
+    String? geminiApiKeys,
+    String? groqApiKeys,
+    String? geminiModel,
+    String? groqModel,
+    bool? autoExtendQueue,
+    bool? falseStartsEnabled,
   }) {
     return AppConfig(
       humanizeEnabled: humanizeEnabled ?? this.humanizeEnabled,
@@ -305,6 +327,13 @@ class AppConfig {
       shiftedHints: shiftedHints ?? this.shiftedHints,
       notifySoundEnabled: notifySoundEnabled ?? this.notifySoundEnabled,
       keySize: keySize ?? this.keySize,
+      aiProvider: aiProvider ?? this.aiProvider,
+      geminiApiKeys: geminiApiKeys ?? this.geminiApiKeys,
+      groqApiKeys: groqApiKeys ?? this.groqApiKeys,
+      geminiModel: geminiModel ?? this.geminiModel,
+      groqModel: groqModel ?? this.groqModel,
+      autoExtendQueue: autoExtendQueue ?? this.autoExtendQueue,
+      falseStartsEnabled: falseStartsEnabled ?? this.falseStartsEnabled,
     );
   }
 
@@ -344,6 +373,13 @@ class AppConfig {
         'shiftedHints': shiftedHints,
         'notifySoundEnabled': notifySoundEnabled,
         'keySize': keySize.name,
+        'aiProvider': aiProvider.name,
+        'geminiApiKeys': geminiApiKeys,
+        'groqApiKeys': groqApiKeys,
+        'geminiModel': geminiModel,
+        'groqModel': groqModel,
+        'autoExtendQueue': autoExtendQueue,
+        'falseStartsEnabled': falseStartsEnabled,
       };
 
   static AppConfig fromJson(Map<String, dynamic> json) {
@@ -389,6 +425,16 @@ class AppConfig {
         (e) => e.name == json['keySize'],
         orElse: () => KeySizeOption.comfortable,
       ),
+      aiProvider: AiProvider.values.firstWhere(
+        (e) => e.name == json['aiProvider'],
+        orElse: () => AiProvider.gemini,
+      ),
+      geminiApiKeys: json['geminiApiKeys'] as String? ?? '',
+      groqApiKeys: json['groqApiKeys'] as String? ?? '',
+      geminiModel: json['geminiModel'] as String? ?? 'gemini-3.8-flash-lite',
+      groqModel: json['groqModel'] as String? ?? 'llama-3.3-70b-versatile',
+      autoExtendQueue: json['autoExtendQueue'] as bool? ?? false,
+      falseStartsEnabled: json['falseStartsEnabled'] as bool? ?? false,
     );
   }
 }

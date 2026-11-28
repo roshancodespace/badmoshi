@@ -31,6 +31,7 @@ class AutomationRunner extends ChangeNotifier {
   final AppConfig Function() getConfig;
   final bool Function() isHidConnected;
   final void Function(AutomationProgress progress)? onProgressChanged;
+  final Future<List<ProjectFile>> Function()? onRequestExtendQueue;
 
   AutomationRunner({
     required this.hid,
@@ -39,6 +40,7 @@ class AutomationRunner extends ChangeNotifier {
     required this.getConfig,
     required this.isHidConnected,
     this.onProgressChanged,
+    this.onRequestExtendQueue,
   });
 
   RunnerPhase phase = RunnerPhase.idle;
@@ -57,6 +59,8 @@ class AutomationRunner extends ChangeNotifier {
   bool _userPaused = false;
   bool _skipFileRequested = false;
   bool _running = false;
+  bool _extendingQueue = false;
+  List<ProjectFile> _activeFiles = const [];
   Timer? _uiTimer;
   DateTime _lastUiNotify = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastNotifSync = DateTime.fromMillisecondsSinceEpoch(0);
@@ -216,7 +220,9 @@ class AutomationRunner extends ChangeNotifier {
     _stopRequested = false;
     _userPaused = false;
     _skipFileRequested = false;
+    _extendingQueue = false;
     _running = true;
+    _activeFiles = List<ProjectFile>.from(files);
 
     if (initialProgress != null) {
       _completedPaths = Set<String>.from(initialProgress.completedPaths);
@@ -224,10 +230,10 @@ class AutomationRunner extends ChangeNotifier {
       elapsedActiveSec = initialProgress.elapsedActiveSec;
     }
 
-    _buildCache(files);
+    _buildCache(_activeFiles);
     final humanizer = Humanizer();
     humanizer.activeTypingMs = elapsedActiveSec * 1000;
-    _recomputeTotalTyped(files);
+    _recomputeTotalTyped(_activeFiles);
 
     _uiTimer?.cancel();
     _uiTimer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -251,12 +257,20 @@ class AutomationRunner extends ChangeNotifier {
     String? lastVisitedPath;
     try {
       while (!_stopRequested && !humanizer.isSessionLimitReached(getConfig())) {
-        final pending =
-            files.where((f) => !_completedPaths.contains(f.path)).toList();
+        final pending = _activeFiles
+            .where((f) => !_completedPaths.contains(f.path))
+            .toList();
         if (pending.isEmpty) break;
 
-        ProjectFile file;
         final cfg = getConfig();
+        if (cfg.autoExtendQueue &&
+            pending.length <= 1 &&
+            onRequestExtendQueue != null &&
+            !_extendingQueue) {
+          unawaited(_triggerAutoExtend());
+        }
+
+        ProjectFile file;
         if (cfg.interleaveFiles && pending.length > 1) {
           final candidates =
               pending.where((f) => f.path != lastVisitedPath).toList();
@@ -271,7 +285,7 @@ class AutomationRunner extends ChangeNotifier {
         }
 
         _skipFileRequested = false;
-        currentFileIndex = files.indexOf(file);
+        currentFileIndex = _activeFiles.indexOf(file);
         currentFilePath = file.path;
         lastVisitedPath = file.path;
 
@@ -281,7 +295,7 @@ class AutomationRunner extends ChangeNotifier {
 
         final outcome = await _processFile(
           file,
-          files,
+          _activeFiles,
           humanizer,
           maxCharsThisVisit: maxChars,
         );
@@ -893,6 +907,67 @@ class AutomationRunner extends ChangeNotifier {
     return false;
   }
 
+  void appendActiveFiles(List<ProjectFile> extra) {
+    if (!_running || extra.isEmpty) return;
+    final existing = _activeFiles.map((e) => e.path).toSet();
+    final added = <ProjectFile>[];
+    for (final f in extra) {
+      if (existing.add(f.path)) {
+        final san = sanitizeTextForHid(f.content);
+        _sanitizedCache[f.path] = san;
+        added.add(f);
+      }
+    }
+    if (added.isEmpty) return;
+    _activeFiles.addAll(added);
+    totalFiles = _activeFiles.length;
+    totalCharsTarget = _activeFiles.fold<int>(
+      0,
+      (sum, f) => sum + (_sanitizedCache[f.path]?.length ?? 0),
+    );
+    _recomputeTotalTyped(_activeFiles);
+    _notifyThrottled(force: true);
+  }
+
+  Future<void> _triggerAutoExtend() async {
+    final cb = onRequestExtendQueue;
+    if (cb == null || _extendingQueue) return;
+    _extendingQueue = true;
+    try {
+      final extra = await cb();
+      appendActiveFiles(extra);
+    } catch (_) {
+      // Non-fatal: session finishes cleanly if AI extension fails.
+    } finally {
+      _extendingQueue = false;
+    }
+  }
+
+  Future<void> _performFalseStart(Humanizer humanizer, AppConfig cfg) async {
+    const drafts = ['// TODO: ', 'const tmp = ', 'if (!ok) ', 'let res = '];
+    final draft = drafts[Random().nextInt(drafts.length)];
+    for (var i = 0; i < draft.length; i++) {
+      if (_stopRequested || _userPaused) return;
+      final stroke = charToHid(draft[i]);
+      if (stroke == null) continue;
+      await hid.sendKeyTap(stroke.usage, modifiers: stroke.modifiers);
+      await Future<void>.delayed(
+        Duration(milliseconds: humanizer.nextDelayMs(cfg, draft[i])),
+      );
+    }
+    await Future<void>.delayed(
+      Duration(milliseconds: 1400 + Random().nextInt(1100)),
+    );
+    for (var i = 0; i < draft.length; i++) {
+      if (_stopRequested || _userPaused) return;
+      await hid.sendKeyTap(HidSpecialKey.backspace);
+      await Future<void>.delayed(
+        Duration(milliseconds: 45 + Random().nextInt(35)),
+      );
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+  }
+
   Future<_FileVisitOutcome> _processFile(
     ProjectFile file,
     List<ProjectFile> allFiles,
@@ -952,6 +1027,8 @@ class AutomationRunner extends ChangeNotifier {
     final startChars = currentFileCharsTyped;
     var charsSinceSave = 0;
     var activeMismatchCount = 0;
+    var lastFalseStartLine = -35;
+    final falseStartRng = Random();
     final healStopwatch = Stopwatch()..start();
 
     while (lineIdx < targetLines.length) {
@@ -1157,6 +1234,15 @@ class AutomationRunner extends ChangeNotifier {
 
         case LineStepTypeChar(:final char):
           final cfg = getConfig();
+          if (cfg.falseStartsEnabled &&
+              lineIdx - lastFalseStartLine >= 35 &&
+              colIdx == targetLines[lineIdx].indexOf(RegExp(r'\S')) &&
+              targetLines[lineIdx].trim().length >= 12 &&
+              falseStartRng.nextInt(30) == 0) {
+            lastFalseStartLine = lineIdx;
+            await _performFalseStart(humanizer, cfg);
+            if (_stopRequested) return _FileVisitOutcome.aborted;
+          }
           final sw = Stopwatch()..start();
 
           final typo = humanizer.maybeTypoChar(cfg, char);

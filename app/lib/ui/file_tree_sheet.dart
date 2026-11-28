@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../app_state.dart';
 import '../core/zip_filter.dart';
 import 'widgets/m3e_button.dart';
+import 'widgets/m3e_button_group.dart';
 
 void showFileTreeSheet(BuildContext context, AppState state) {
   Navigator.of(context).push(
@@ -351,33 +352,24 @@ class _FileTreeScreenState extends State<_FileTreeScreen> {
                 ),
               ),
               if (_topExtensions.length > 1) ...[
-                const SizedBox(height: 6),
-                SizedBox(
-                  height: 34,
-                  child: ListView(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    children: [
-                      FilterChip(
-                        selected: _extFilter == null,
-                        showCheckmark: false,
-                        label: const Text('All types',
-                            style: TextStyle(fontSize: 12)),
-                        onSelected: (_) => setState(() => _extFilter = null),
-                      ),
-                      for (final ext in _topExtensions) ...[
-                        const SizedBox(width: 6),
-                        FilterChip(
-                          selected: _extFilter == ext,
-                          showCheckmark: false,
-                          label: Text('.$ext',
-                              style: const TextStyle(fontSize: 12)),
-                          onSelected: (_) => setState(() {
-                            _extFilter = _extFilter == ext ? null : ext;
-                          }),
-                        ),
-                      ],
+                const SizedBox(height: 8),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: M3eButtonGroup<String>.single(
+                    items: [
+                      const M3eGroupItem(value: '__all__', label: 'All types'),
+                      for (final ext in _topExtensions)
+                        M3eGroupItem(value: ext, label: '.$ext'),
                     ],
+                    selected: _extFilter ?? '__all__',
+                    onChanged: (val) => setState(() {
+                      if (val == null || val == '__all__') {
+                        _extFilter = null;
+                      } else {
+                        _extFilter = val;
+                      }
+                    }),
                   ),
                 ),
               ],

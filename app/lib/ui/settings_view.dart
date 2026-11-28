@@ -2,8 +2,10 @@
 import 'package:flutter/cupertino.dart';
 import 'package:material_ui/material_ui.dart';
 import '../app_state.dart';
+import '../core/ai_models.dart';
 import '../core/config.dart';
 import '../core/keymap.dart';
+import 'ai_studio_sheet.dart';
 import 'theme.dart';
 import 'widgets/m3e_button.dart';
 import 'widgets/m3e_button_group.dart';
@@ -222,10 +224,200 @@ class SettingsView extends StatelessWidget {
               ),
             ],
           ),
+          const SizedBox(height: 16),
+
+          _KoderCard(
+            icon: CupertinoIcons.sparkles,
+            title: 'AI Studio (Gemini & Groq)',
+            children: [
+              M3eButtonGroup<AiProvider>.single(
+                connected: true,
+                items: const [
+                  M3eGroupItem(
+                    value: AiProvider.gemini,
+                    label: 'Gemini',
+                    icon: CupertinoIcons.sparkles,
+                  ),
+                  M3eGroupItem(
+                    value: AiProvider.groq,
+                    label: 'Groq',
+                    icon: CupertinoIcons.bolt_fill,
+                  ),
+                ],
+                selected: cfg.aiProvider,
+                onChanged: (v) {
+                  if (v != null) {
+                    state.updateConfig(cfg.copyWith(aiProvider: v));
+                  }
+                },
+              ),
+              const SizedBox(height: 12),
+              Text(
+                cfg.aiProvider == AiProvider.gemini
+                    ? 'Gemini model'
+                    : 'Groq model',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 8),
+              Builder(
+                builder: (context) {
+                  final presets = cfg.aiProvider == AiProvider.gemini
+                      ? geminiModelPresets
+                      : groqModelPresets;
+                  final activeModel = cfg.aiProvider == AiProvider.gemini
+                      ? cfg.geminiModel
+                      : cfg.groqModel;
+                  final isCustom = !presets.contains(activeModel);
+                  return M3eButtonGroup<String>.single(
+                    items: [
+                      for (final m in presets) M3eGroupItem(value: m, label: m),
+                      M3eGroupItem(
+                        value: '__custom__',
+                        label: isCustom ? activeModel : 'Custom',
+                        icon: CupertinoIcons.pencil,
+                      ),
+                    ],
+                    selected: isCustom ? '__custom__' : activeModel,
+                    onChanged: (val) {
+                      if (val == null) return;
+                      if (val == '__custom__') {
+                        _promptTextDialog(
+                          context,
+                          title: 'Custom model ID',
+                          initial: activeModel,
+                          hint: cfg.aiProvider == AiProvider.gemini
+                              ? 'e.g. gemini-3.8-pro'
+                              : 'e.g. llama-3.3-70b-versatile',
+                          multiline: false,
+                          onSave: (next) {
+                            if (next.trim().isEmpty) return;
+                            state.updateConfig(
+                              cfg.aiProvider == AiProvider.gemini
+                                  ? cfg.copyWith(geminiModel: next.trim())
+                                  : cfg.copyWith(groqModel: next.trim()),
+                            );
+                          },
+                        );
+                        return;
+                      }
+                      state.updateConfig(
+                        cfg.aiProvider == AiProvider.gemini
+                            ? cfg.copyWith(geminiModel: val)
+                            : cfg.copyWith(groqModel: val),
+                      );
+                    },
+                  );
+                },
+              ),
+              const SizedBox(height: 12),
+              Material(
+                color: cs.surfaceContainerHigh.withValues(alpha: 0.72),
+                borderRadius: BorderRadius.circular(18),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: () => showApiKeysSheet(
+                    context,
+                    state,
+                    initialProvider: cfg.aiProvider,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+                    child: Row(
+                      children: [
+                        Icon(
+                          CupertinoIcons.lock_shield,
+                          size: 20,
+                          color: cs.primary,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'API keys (failover stack)',
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${parseKeyList(cfg.geminiApiKeys).length} Gemini · ${parseKeyList(cfg.groqApiKeys).length} Groq',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        M3eButton.tonal(
+                          size: M3eButtonSize.small,
+                          icon: CupertinoIcons.chevron_right,
+                          label: 'Manage',
+                          onPressed: () => showApiKeysSheet(
+                            context,
+                            state,
+                            initialProvider: cfg.aiProvider,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              _SwitchRow(
+                title: 'Auto-extend queue (4-5h+)',
+                subtitle: 'Auto-generate next feature files before queue ends',
+                value: cfg.autoExtendQueue,
+                onChanged: (v) =>
+                    state.updateConfig(cfg.copyWith(autoExtendQueue: v)),
+              ),
+              _SwitchRow(
+                title: 'Human false starts',
+                subtitle: 'Occasionally draft a short line, pause, then rewrite',
+                value: cfg.falseStartsEnabled,
+                onChanged: (v) =>
+                    state.updateConfig(cfg.copyWith(falseStartsEnabled: v)),
+              ),
+            ],
+          ),
         ],
       ),
     );
   }
+}
+
+void _promptTextDialog(
+  BuildContext context, {
+  required String title,
+  required String initial,
+  required String hint,
+  required bool multiline,
+  required ValueChanged<String> onSave,
+}) {
+  final ctrl = TextEditingController(text: initial);
+  showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: TextField(
+        controller: ctrl,
+        minLines: multiline ? 4 : 1,
+        maxLines: multiline ? 8 : 1,
+        decoration: InputDecoration(hintText: hint),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            onSave(ctrl.text);
+            Navigator.pop(ctx);
+          },
+          child: const Text('Save'),
+        ),
+      ],
+    ),
+  );
 }
 
 class _KoderCard extends StatelessWidget {
