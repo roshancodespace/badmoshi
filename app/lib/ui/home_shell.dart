@@ -6,6 +6,7 @@ import 'autotyper_view.dart';
 import 'keyboard_view.dart';
 import 'qr_scan_sheet.dart';
 import 'settings_view.dart';
+import 'update_service.dart';
 import 'widgets/minimized_player_orb.dart';
 
 class HomeShell extends StatefulWidget {
@@ -36,6 +37,9 @@ class _HomeShellState extends State<HomeShell>
       duration: const Duration(milliseconds: 340),
       value: 1.0,
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) checkAndNotifyOnStartup(context);
+    });
   }
 
   @override

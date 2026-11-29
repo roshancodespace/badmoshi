@@ -7,6 +7,7 @@ import '../core/config.dart';
 import '../core/keymap.dart';
 import 'ai_studio_sheet.dart';
 import 'theme.dart';
+import 'update_service.dart';
 import 'widgets/m3e_button.dart';
 import 'widgets/m3e_button_group.dart';
 
@@ -375,6 +376,37 @@ class SettingsView extends StatelessWidget {
                 value: cfg.falseStartsEnabled,
                 onChanged: (v) =>
                     state.updateConfig(cfg.copyWith(falseStartsEnabled: v)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          _KoderCard(
+            icon: CupertinoIcons.arrow_down_circle,
+            title: 'Updates',
+            children: [
+              _InfoRow(
+                icon: CupertinoIcons.cloud_download,
+                label: 'Check for update',
+                value: 'Check',
+                onTap: () async {
+                  final res = await checkForAppUpdate();
+                  if (!context.mounted) return;
+                  if (res.error != null) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Update check failed: ${res.error}')),
+                    );
+                    return;
+                  }
+                  if (res.update == null) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('You are on the latest version (v${res.currentVersion}).'),
+                      ),
+                    );
+                    return;
+                  }
+                  await showUpdateDialog(context, res.update!, res.currentVersion);
+                },
               ),
             ],
           ),

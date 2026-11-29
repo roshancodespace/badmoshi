@@ -1,0 +1,250 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Custom version (e.g. 1.2.3 or 1.2.3+4). Defaults to pushed tag or pubspec.yaml.'
+        required: false
+        type: string
+        default: ''
+      extension_name:
+        description: 'Spoof extension name (replaces "Remote Coder" and package name).'
+        required: false
+        type: string
+        default: ''
+      create_release:
+        description: 'Create a GitHub Release (always true for tag pushes).'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-metadata:
+    runs-on: ubuntu-latest
+    outputs:
+      app_version: ${{ steps.meta.outputs.app_version }}
+      ext_version: ${{ steps.meta.outputs.ext_version }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      ext_display_name: ${{ steps.meta.outputs.ext_display_name }}
+      ext_pkg_name: ${{ steps.meta.outputs.ext_pkg_name }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version and extension name
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_EXT_NAME: ${{ github.event.inputs.extension_name }}
+          INPUT_CREATE_RELEASE: ${{ github.event.inputs.create_release }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          RAW_VERSION="$INPUT_VERSION"
+
+          if [ -z "$RAW_VERSION" ] && [ "$REF_TYPE" = "tag" ]; then
+            RAW_VERSION="$REF_NAME"
+          fi
+
+          if [ -z "$RAW_VERSION" ]; then
+            RAW_VERSION=$(grep -E '^version:' app/pubspec.yaml | head -n1 | sed -E 's/^version:\s*//; s/\s*$//')
+          fi
+
+          # Strip leading 'v' if present (e.g. v1.2.3 -> 1.2.3)
+          APP_VERSION="${RAW_VERSION#v}"
+          # VS Code extension semver does not allow +build metadata
+          EXT_VERSION="${APP_VERSION%%+*}"
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG_NAME="$REF_NAME"
+            SHOULD_RELEASE="true"
+          else
+            TAG_NAME="v${APP_VERSION}"
+            if [ "$INPUT_CREATE_RELEASE" = "true" ]; then
+              SHOULD_RELEASE="true"
+            else
+              SHOULD_RELEASE="false"
+            fi
+          fi
+
+          if [ -n "$INPUT_EXT_NAME" ]; then
+            EXT_DISPLAY_NAME="$INPUT_EXT_NAME"
+            EXT_PKG_NAME=$(printf '%s' "$EXT_DISPLAY_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+            if [ -z "$EXT_PKG_NAME" ]; then
+              EXT_PKG_NAME="remote-coder"
+            fi
+          else
+            EXT_DISPLAY_NAME="Remote Coder"
+            EXT_PKG_NAME="remote-coder"
+          fi
+
+          {
+            echo "app_version=$APP_VERSION"
+            echo "ext_version=$EXT_VERSION"
+            echo "tag_name=$TAG_NAME"
+            echo "ext_display_name=$EXT_DISPLAY_NAME"
+            echo "ext_pkg_name=$EXT_PKG_NAME"
+            echo "should_release=$SHOULD_RELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+  build-extension:
+    needs: resolve-metadata
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: extension/pnpm-lock.yaml
+
+      - name: Override extension version and name
+        env:
+          EXT_VERSION: ${{ needs.resolve-metadata.outputs.ext_version }}
+          EXT_DISPLAY_NAME: ${{ needs.resolve-metadata.outputs.ext_display_name }}
+          EXT_PKG_NAME: ${{ needs.resolve-metadata.outputs.ext_pkg_name }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkgPath = "extension/package.json";
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            pkg.version = process.env.EXT_VERSION;
+            pkg.name = process.env.EXT_PKG_NAME;
+            pkg.displayName = process.env.EXT_DISPLAY_NAME;
+            if (pkg.contributes?.commands) {
+              for (const cmd of pkg.contributes.commands) {
+                if (cmd.category === "Remote Coder") cmd.category = process.env.EXT_DISPLAY_NAME;
+              }
+            }
+            if (pkg.contributes?.configuration?.title === "Remote Coder") {
+              pkg.contributes.configuration.title = process.env.EXT_DISPLAY_NAME;
+            }
+            if (pkg.contributes?.viewsContainers?.activitybar) {
+              for (const bar of pkg.contributes.viewsContainers.activitybar) {
+                if (bar.title === "Remote Coder") bar.title = process.env.EXT_DISPLAY_NAME;
+              }
+            }
+            if (pkg.contributes?.views?.remoteCoder) {
+              for (const view of pkg.contributes.views.remoteCoder) {
+                if (view.name === "Remote Coder") view.name = process.env.EXT_DISPLAY_NAME;
+              }
+            }
+            fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+
+            if (process.env.EXT_DISPLAY_NAME !== "Remote Coder") {
+              for (const file of [
+                "extension/src/extension.ts",
+                "extension/src/ui/statusBar.ts",
+                "extension/src/ui/panelView.ts",
+              ]) {
+                const content = fs.readFileSync(file, "utf8");
+                fs.writeFileSync(file, content.replaceAll("Remote Coder", process.env.EXT_DISPLAY_NAME));
+              }
+            }
+          '
+
+      - name: Install dependencies
+        working-directory: extension
+        run: pnpm install --frozen-lockfile
+
+      - name: Test, lint, and package VSIX
+        working-directory: extension
+        run: pnpm release
+
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-vsix
+          path: extension/*.vsix
+
+  build-app:
+    needs: resolve-metadata
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Override pubspec.yaml version
+        env:
+          APP_VERSION: ${{ needs.resolve-metadata.outputs.app_version }}
+        run: |
+          sed -i -E "s/^version:.*/version: ${APP_VERSION}/" app/pubspec.yaml
+          grep '^version:' app/pubspec.yaml
+
+      - name: Get Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Run Flutter tests
+        working-directory: app
+        run: flutter test
+
+      - name: Build release APK
+        working-directory: app
+        run: flutter build apk --release
+
+      - name: Rename APK for release
+        env:
+          APP_VERSION: ${{ needs.resolve-metadata.outputs.app_version }}
+        run: |
+          cp app/build/app/outputs/flutter-apk/app-release.apk "remote-coder-${APP_VERSION}.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-apk
+          path: remote-coder-*.apk
+
+  release:
+    needs: [resolve-metadata, build-extension, build-app]
+    if: needs.resolve-metadata.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: extension-vsix
+          path: release-assets
+
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-apk
+          path: release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-metadata.outputs.tag_name }}
+          name: ${{ needs.resolve-metadata.outputs.tag_name }}
+          generate_release_notes: true
+          files: release-assets/*

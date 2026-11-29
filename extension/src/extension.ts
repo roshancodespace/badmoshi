@@ -1,3 +1,7 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { GITHUB_LATEST_RELEASE_URL, compareSemver, parseLatestVsixRelease } from './core/updater';
 import * as vscode from 'vscode';
 import { getOrCreateToken, readConfig, regenerateToken } from './config.js';
 import { getLanAddresses } from './core/network.js';
@@ -203,6 +207,61 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand('remoteCoder.navigate', () => {
       openNavigatorForHuman(() => fileIndex.getFiles());
+    }),
+    vscode.commands.registerCommand('remoteCoder.checkUpdate', async () => {
+      const current = String(context.extension.packageJSON?.version ?? '0.0.0');
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: 'Checking for updates...' },
+        async () => {
+          try {
+            const res = await fetch(GITHUB_LATEST_RELEASE_URL, {
+              headers: { Accept: 'application/vnd.github+json' },
+            });
+            if (!res.ok) {
+              void vscode.window.showErrorMessage(`Update check failed (HTTP ${res.status})`);
+              return;
+            }
+            const release = parseLatestVsixRelease(await res.text());
+            if (!release || compareSemver(release.version, current) <= 0) {
+              void vscode.window.showInformationMessage(`Already on the latest version (v${current}).`);
+              return;
+            }
+            if (!release.vsixUrl) {
+              void vscode.window.showWarningMessage(`Update v${release.version} found, but no .vsix asset is attached.`);
+              return;
+            }
+            const choice = await vscode.window.showInformationMessage(
+              `Update available: v${release.version} (current v${current}). Install now?`,
+              'Install & Reload',
+              'Later',
+            );
+            if (choice !== 'Install & Reload') return;
+
+            const vsixRes = await fetch(release.vsixUrl);
+            if (!vsixRes.ok) {
+              void vscode.window.showErrorMessage(`Failed to download VSIX (HTTP ${vsixRes.status})`);
+              return;
+            }
+            const vsixPath = path.join(os.tmpdir(), `remote-coder-${release.version}.vsix`);
+            fs.writeFileSync(vsixPath, Buffer.from(await vsixRes.arrayBuffer()));
+            await vscode.commands.executeCommand(
+              'workbench.extensions.installExtension',
+              vscode.Uri.file(vsixPath),
+            );
+            const reload = await vscode.window.showInformationMessage(
+              `Installed v${release.version}. Reload window to apply.`,
+              'Reload Window',
+            );
+            if (reload === 'Reload Window') {
+              await vscode.commands.executeCommand('workbench.action.reloadWindow');
+            }
+          } catch (err) {
+            void vscode.window.showErrorMessage(
+              `Update check failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        },
+      );
     }),
     vscode.commands.registerCommand('remoteCoder.showPanel', async () => {
       await vscode.commands.executeCommand('remoteCoder.panel.focus');

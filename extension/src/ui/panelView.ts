@@ -313,6 +313,7 @@ function html(n: string): string {
 
   $('btn-copy').addEventListener('click', () => vscode.postMessage({ command: 'copyUrl' }));
   $('btn-regen').addEventListener('click', () => vscode.postMessage({ command: 'regenerateToken' }));
+  $('btn-update').addEventListener('click', () => vscode.postMessage({ command: 'checkUpdate' }));
 })();
 </script>
 </body>
@@ -338,6 +339,8 @@ export function createPanelProvider(): {
           void vscode.commands.executeCommand('remoteCoder.copyUrl');
         } else if (msg.command === 'regenerateToken') {
           void vscode.commands.executeCommand('remoteCoder.regenerateToken');
+        } else if (msg.command === 'checkUpdate') {
+          void vscode.commands.executeCommand('remoteCoder.checkUpdate');
         }
       });
       webviewView.onDidChangeVisibility(() => {

@@ -52,6 +52,11 @@
         "command": "remoteCoder.showPanel",
         "title": "Show Panel",
         "category": "Remote Coder"
+      },
+      {
+        "command": "remoteCoder.checkUpdate",
+        "title": "Check for Updates",
+        "category": "Remote Coder"
       }
     ],
     "keybindings": [
