@@ -81,14 +81,14 @@ class AiClient {
     final geminiKeys = parseKeyList(config.geminiApiKeys);
     final groqKeys = parseKeyList(config.groqApiKeys);
 
+    final geminiModel = normalizeGeminiModel(config.geminiModel);
+    final groqModel = normalizeGroqModel(config.groqModel);
     final attempts = <({AiProvider provider, String model, String key, int idx})>[];
     if (config.aiProvider == AiProvider.gemini) {
       for (var i = 0; i < geminiKeys.length; i++) {
         attempts.add((
           provider: AiProvider.gemini,
-          model: config.geminiModel.trim().isEmpty
-              ? geminiModelPresets.first
-              : config.geminiModel.trim(),
+          model: geminiModel,
           key: geminiKeys[i],
           idx: i + 1,
         ));
@@ -96,9 +96,7 @@ class AiClient {
       for (var i = 0; i < groqKeys.length; i++) {
         attempts.add((
           provider: AiProvider.groq,
-          model: config.groqModel.trim().isEmpty
-              ? groqModelPresets.first
-              : config.groqModel.trim(),
+          model: groqModel,
           key: groqKeys[i],
           idx: i + 1,
         ));
@@ -107,9 +105,7 @@ class AiClient {
       for (var i = 0; i < groqKeys.length; i++) {
         attempts.add((
           provider: AiProvider.groq,
-          model: config.groqModel.trim().isEmpty
-              ? groqModelPresets.first
-              : config.groqModel.trim(),
+          model: groqModel,
           key: groqKeys[i],
           idx: i + 1,
         ));
@@ -117,9 +113,7 @@ class AiClient {
       for (var i = 0; i < geminiKeys.length; i++) {
         attempts.add((
           provider: AiProvider.gemini,
-          model: config.geminiModel.trim().isEmpty
-              ? geminiModelPresets.first
-              : config.geminiModel.trim(),
+          model: geminiModel,
           key: geminiKeys[i],
           idx: i + 1,
         ));
@@ -164,14 +158,39 @@ class AiClient {
     throw Exception('All ${attempts.length} API keys failed (${errors.last})');
   }
 
+  String _extractApiError(http.Response res) {
+    try {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map<String, dynamic>) {
+        final err = decoded['error'];
+        if (err is Map<String, dynamic>) {
+          final msg = (err['message'] as String?)?.trim();
+          final code = (err['code'] as String?)?.trim();
+          if (msg != null && msg.isNotEmpty) {
+            final shortMsg = msg.length > 120 ? '${msg.substring(0, 120)}...' : msg;
+            return code != null && code.isNotEmpty
+                ? 'HTTP ${res.statusCode} ($code): $shortMsg'
+                : 'HTTP ${res.statusCode}: $shortMsg';
+          }
+        }
+      }
+    } catch (_) {
+      // Ignore non-JSON error bodies.
+    }
+    return 'HTTP ${res.statusCode}';
+  }
+
   Future<String> _callGemini({
     required String apiKey,
     required String model,
     required String prompt,
     required bool jsonMode,
+    bool allowFallback = true,
   }) async {
-    final uri = Uri.parse(
-      'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey',
+    final uri = Uri.https(
+      'generativelanguage.googleapis.com',
+      '/v1beta/models/${Uri.encodeComponent(model.trim())}:generateContent',
+      {'key': apiKey.trim()},
     );
     final body = <String, dynamic>{
       'contents': [
@@ -183,6 +202,7 @@ class AiClient {
       ],
       'generationConfig': {
         'temperature': 0.85,
+        'maxOutputTokens': 16384,
         if (jsonMode) 'responseMimeType': 'application/json',
       },
     };
@@ -195,8 +215,18 @@ class AiClient {
         )
         .timeout(const Duration(seconds: 75));
 
+    if (res.statusCode == 400 && jsonMode && allowFallback) {
+      return _callGemini(
+        apiKey: apiKey,
+        model: model,
+        prompt: prompt,
+        jsonMode: false,
+        allowFallback: false,
+      );
+    }
+
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw Exception('HTTP ${res.statusCode}');
+      throw Exception(_extractApiError(res));
     }
 
     final decoded = jsonDecode(res.body) as Map<String, dynamic>;
@@ -218,11 +248,13 @@ class AiClient {
     required String model,
     required String prompt,
     required bool jsonMode,
+    bool includeMaxTokens = true,
   }) async {
     final uri = Uri.parse('https://api.groq.com/openai/v1/chat/completions');
     final body = <String, dynamic>{
-      'model': model,
+      'model': model.trim(),
       'temperature': 0.85,
+      if (includeMaxTokens) 'max_tokens': 8192,
       'messages': [
         {'role': 'user', 'content': prompt}
       ],
@@ -234,14 +266,26 @@ class AiClient {
           uri,
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': 'Bearer $apiKey',
+            'Authorization': 'Bearer ${apiKey.trim()}',
           },
           body: jsonEncode(body),
         )
         .timeout(const Duration(seconds: 75));
 
+    // Groq returns HTTP 400 (json_validate_failed) when strict JSON mode
+    // trips on reasoning tags, escaping, or token limits; retry without it.
+    if (res.statusCode == 400 && (jsonMode || includeMaxTokens)) {
+      return _callGroq(
+        apiKey: apiKey,
+        model: model,
+        prompt: prompt,
+        jsonMode: false,
+        includeMaxTokens: false,
+      );
+    }
+
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw Exception('HTTP ${res.statusCode}');
+      throw Exception(_extractApiError(res));
     }
 
     final decoded = jsonDecode(res.body) as Map<String, dynamic>;

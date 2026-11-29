@@ -286,7 +286,7 @@ class SettingsView extends StatelessWidget {
                           title: 'Custom model ID',
                           initial: activeModel,
                           hint: cfg.aiProvider == AiProvider.gemini
-                              ? 'e.g. gemini-3.8-pro'
+                              ? 'e.g. gemini-4-carbon'
                               : 'e.g. llama-3.3-70b-versatile',
                           multiline: false,
                           onSave: (next) {

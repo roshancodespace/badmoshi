@@ -259,6 +259,22 @@ class AppState extends ChangeNotifier {
     await hid.disconnect();
   }
 
+  Future<bool> unpairDevice(String address) async {
+    if (_config.lastBtAddress == address) {
+      await updateConfig(_config.copyWith(clearLastBtAddress: true));
+    }
+    final ok = await hid.unpair(address);
+    if (ok) {
+      _bondedDevices =
+          _bondedDevices.where((d) => d.address != address).toList();
+      notifyListeners();
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    await refreshBondedDevices();
+    await refreshBtState();
+    return ok;
+  }
+
   Future<void> tapHidKey(int usage, {int modifiers = 0}) async {
     if (!_hidStatus.isConnected) return;
     await hid.sendKeyTap(usage, modifiers: modifiers);

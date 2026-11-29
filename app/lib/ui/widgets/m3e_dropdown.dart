@@ -13,6 +13,10 @@ class M3eDropdown<T> extends StatefulWidget {
   final VoidCallback? onOpen;
   final Widget Function(BuildContext context, bool isOpen, VoidCallback toggle)?
       triggerBuilder;
+  final EdgeInsetsGeometry itemPadding;
+  final double itemFontSize;
+  final double itemMinHeight;
+  final double maxMenuHeight;
 
   const M3eDropdown({
     super.key,
@@ -24,6 +28,10 @@ class M3eDropdown<T> extends StatefulWidget {
     this.isExpanded = true,
     this.onOpen,
     this.triggerBuilder,
+    this.itemPadding = const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+    this.itemFontSize = 14.5,
+    this.itemMinHeight = 48.0,
+    this.maxMenuHeight = 340.0,
   });
 
   @override
@@ -74,6 +82,8 @@ class M3eDropdownState<T> extends State<M3eDropdown<T>>
     }
   }
 
+  Future<void> closeMenu() => _closeMenu();
+
   void _openMenu() {
     final renderBox = context.findRenderObject() as RenderBox?;
     if (renderBox != null && renderBox.hasSize) {
@@ -100,11 +110,15 @@ class M3eDropdownState<T> extends State<M3eDropdown<T>>
       final spaceBelow =
           screenH - media.padding.bottom - 12.0 - (offset.dy + _triggerSize.height);
       final spaceAbove = offset.dy - (media.padding.top + 12.0);
-      final estimatedMenuH = math.min(widget.items.length * 48.0 + 16.0, 280.0);
+      final estimatedMenuH = math.min(
+        widget.items.length * (widget.itemMinHeight + 3.0) + 16.0,
+        widget.maxMenuHeight,
+      );
       _openAbove = spaceBelow < estimatedMenuH && spaceAbove > spaceBelow;
 
       final availableH = _openAbove ? spaceAbove : spaceBelow;
-      _menuMaxHeight = math.min(280.0, math.max(120.0, availableH - 6.0));
+      _menuMaxHeight =
+          math.min(widget.maxMenuHeight, math.max(120.0, availableH - 6.0));
     }
 
     widget.onOpen?.call();
@@ -228,6 +242,9 @@ class M3eDropdownState<T> extends State<M3eDropdown<T>>
                                 item: widget.items[i],
                                 isSelected: widget.items[i].value == widget.value,
                                 radius: _itemRadius(i, widget.items.length),
+                                padding: widget.itemPadding,
+                                fontSize: widget.itemFontSize,
+                                minHeight: widget.itemMinHeight,
                                 onTap: () async {
                                   final val = widget.items[i].value;
                                   await _closeMenu();
@@ -294,12 +311,18 @@ class _M3eDropdownItem<T> extends StatelessWidget {
   final DropdownMenuItem<T> item;
   final bool isSelected;
   final BorderRadius radius;
+  final EdgeInsetsGeometry padding;
+  final double fontSize;
+  final double minHeight;
   final VoidCallback onTap;
 
   const _M3eDropdownItem({
     required this.item,
     required this.isSelected,
     required this.radius,
+    required this.padding,
+    required this.fontSize,
+    required this.minHeight,
     required this.onTap,
   });
 
@@ -318,27 +341,30 @@ class _M3eDropdownItem<T> extends StatelessWidget {
           onTap: item.enabled ? onTap : null,
           borderRadius: radius,
           splashFactory: NoSplash.splashFactory,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-            child: Row(
-              children: [
-                Expanded(
-                  child: DefaultTextStyle.merge(
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: fg,
-                      fontSize: 13.5,
-                      fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: minHeight),
+            child: Padding(
+              padding: padding,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: DefaultTextStyle.merge(
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: fg,
+                        fontSize: fontSize,
+                        fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                      ),
+                      child: item.child,
                     ),
-                    child: item.child,
                   ),
-                ),
-                if (isSelected) ...[
-                  const SizedBox(width: 8),
-                  Icon(CupertinoIcons.checkmark_alt, size: 17, color: fg),
+                  if (isSelected) ...[
+                    const SizedBox(width: 8),
+                    Icon(CupertinoIcons.checkmark_alt, size: 18, color: fg),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),

@@ -7,16 +7,35 @@ enum AiProvider { gemini, groq }
 enum AiProjectSize { quick, standard, marathon }
 
 const List<String> geminiModelPresets = [
-  'gemini-3.8-flash-lite',
+  'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
-  'gemini-3.8-pro',
+  'gemini-4-hydrogen',
+  'gemini-3.1-pro-preview',
 ];
 
 const List<String> groqModelPresets = [
   'llama-3.3-70b-versatile',
   'llama-3.1-8b-instant',
-  'qwen-qwq-32b',
+  'qwen/qwen3-32b',
 ];
+
+String normalizeGeminiModel(String raw) {
+  final trimmed = raw.trim();
+  return switch (trimmed) {
+    '' || 'gemini-3.8-flash-lite' => 'gemini-3.5-flash-lite',
+    'gemini-3.8-pro' => 'gemini-3.1-pro-preview',
+    _ => trimmed,
+  };
+}
+
+String normalizeGroqModel(String raw) {
+  final trimmed = raw.trim();
+  return switch (trimmed) {
+    '' => groqModelPresets.first,
+    'qwen-qwq-32b' => 'qwen/qwen3-32b',
+    _ => trimmed,
+  };
+}
 
 const List<String> surpriseProjectIdeas = [
   'Go distributed in-memory cache with TTL eviction and HTTP metrics',
@@ -46,10 +65,29 @@ List<String> parseKeyList(String raw) {
 }
 
 String _stripCodeFences(String raw) {
-  final trimmed = raw.trim();
+  var cleaned = raw
+      .replaceAll(RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false), '')
+      .trim();
   final match = RegExp(r'^```[a-zA-Z0-9_-]*\s*\n([\s\S]*?)\n```$')
-      .firstMatch(trimmed);
-  return match != null ? match.group(1)!.trim() : trimmed;
+      .firstMatch(cleaned);
+  if (match != null) {
+    cleaned = match.group(1)!.trim();
+  }
+  return cleaned;
+}
+
+dynamic _decodeJsonObject(String raw) {
+  final cleaned = _stripCodeFences(raw);
+  try {
+    return jsonDecode(cleaned);
+  } on FormatException {
+    final start = cleaned.indexOf('{');
+    final end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      return jsonDecode(cleaned.substring(start, end + 1));
+    }
+    rethrow;
+  }
 }
 
 String _sanitizePath(String rawPath) {
@@ -68,8 +106,7 @@ String _normalizeContent(String raw) =>
   String rawText,
   String fallbackName,
 ) {
-  final cleaned = _stripCodeFences(rawText);
-  final decoded = jsonDecode(cleaned);
+  final decoded = _decodeJsonObject(rawText);
   if (decoded is! Map<String, dynamic>) {
     throw const FormatException('AI response was not a JSON object.');
   }

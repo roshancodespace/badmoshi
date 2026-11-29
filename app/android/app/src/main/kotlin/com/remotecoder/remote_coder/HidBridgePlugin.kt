@@ -101,6 +101,24 @@ class HidBridgePlugin(
                         emitStatus()
                     }
                 }
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    @Suppress("DEPRECATION")
+                    val dev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    } else {
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                    if (bondState == BluetoothDevice.BOND_NONE && dev != null && dev.address == connectedDevice?.address) {
+                        connectedDevice = null
+                        isConnecting = false
+                        capsLockOn = false
+                        mainHandler.removeCallbacks(connectTimeoutRunnable)
+                    }
+                    if (bondState == BluetoothDevice.BOND_BONDED || bondState == BluetoothDevice.BOND_NONE) {
+                        emitStatus()
+                    }
+                }
             }
         }
     }
@@ -200,6 +218,7 @@ class HidBridgePlugin(
         val filter = IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         }
         appContext.registerReceiver(btStateReceiver, filter)
         receiverRegistered = true
@@ -298,6 +317,10 @@ class HidBridgePlugin(
                 startActivitySafe(intent)
                 result.success(null)
             }
+            "openBluetoothSettings" -> {
+                startActivitySafe(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                result.success(null)
+            }
             "requestBatteryOptimizationExemption" -> {
                 requestBatteryExemption()
                 result.success(null)
@@ -332,6 +355,10 @@ class HidBridgePlugin(
             "disconnect" -> {
                 disconnectCurrent()
                 result.success(null)
+            }
+            "unpair" -> {
+                val addr = call.argument<String>("address")
+                result.success(unpairDevice(addr))
             }
             "sendKeyTap" -> {
                 val usage = call.argument<Int>("usage") ?: 0
@@ -626,6 +653,26 @@ class HidBridgePlugin(
         if (hasBtPermissions()) {
             dev.disconnect(target)
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun unpairDevice(address: String?): Boolean {
+        val adapter = btAdapter ?: return false
+        if (!hasBtPermissions() || address.isNullOrBlank()) return false
+        val target = adapter.bondedDevices.firstOrNull { it.address == address } ?: return false
+        if (connectedDevice?.address == address) {
+            disconnectCurrent()
+            connectedDevice = null
+            capsLockOn = false
+        }
+        val ok = try {
+            val method = target.javaClass.getMethod("removeBond")
+            (method.invoke(target) as? Boolean) ?: false
+        } catch (_: Exception) {
+            false
+        }
+        emitStatus()
+        return ok
     }
 
     @SuppressLint("MissingPermission")

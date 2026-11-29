@@ -102,6 +102,8 @@ class HidBridge {
   Future<void> requestDiscoverable({int seconds = 120}) =>
       _method.invokeMethod<void>('requestDiscoverable', {'seconds': seconds});
   Future<void> openAppSettings() => _method.invokeMethod<void>('openAppSettings');
+  Future<void> openBluetoothSettings() =>
+      _method.invokeMethod<void>('openBluetoothSettings');
   Future<void> requestBatteryOptimizationExemption() =>
       _method.invokeMethod<void>('requestBatteryOptimizationExemption');
 
@@ -124,6 +126,9 @@ class HidBridge {
       await _method.invokeMethod<bool>('connect', {'address': address}) ?? false;
 
   Future<void> disconnect() => _method.invokeMethod<void>('disconnect');
+
+  Future<bool> unpair(String address) async =>
+      await _method.invokeMethod<bool>('unpair', {'address': address}) ?? false;
 
   Future<bool> sendKeyTap(int usage, {int modifiers = 0, int dwellMs = 8}) async =>
       await _method.invokeMethod<bool>('sendKeyTap', {

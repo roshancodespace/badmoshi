@@ -43,6 +43,26 @@ class LineStepSkipAutoClosedNextLine extends LineStep {
   const LineStepSkipAutoClosedNextLine(this.nextLineIdx, this.nextCol);
 }
 
+bool _isEscapedAt(String line, int index) {
+  var backslashes = 0;
+  var k = index - 1;
+  while (k >= 0 && line[k] == '\\') {
+    backslashes++;
+    k--;
+  }
+  return backslashes.isOdd;
+}
+
+bool _isOpeningSymmetricQuote(String line, int colIdx, String quote) {
+  var count = 0;
+  for (var i = 0; i < colIdx; i++) {
+    if (line[i] == quote && !_isEscapedAt(line, i)) {
+      count++;
+    }
+  }
+  return count.isEven;
+}
+
 LineStep planLineStep({
   required List<String> targetLines,
   required int lineIdx,
@@ -95,10 +115,25 @@ LineStep planLineStep({
   }
 
   if (colIdx < line.length) {
-    final closerLen = language.matchAutoCloserAtCursor(
-      liveAfterCursor: liveAfter,
-      targetAtCursor: line.substring(colIdx),
-    );
+    final ch = line[colIdx];
+    final isEscaped = _isEscapedAt(line, colIdx);
+    var closerLen = 0;
+
+    if (!isEscaped) {
+      final isQuote = ch == '"' || ch == "'" || ch == '`';
+      if (isQuote && _isOpeningSymmetricQuote(line, colIdx, ch)) {
+        // Opening quote: only step over if an empty auto-closed pair sits right ahead.
+        if (liveAfter.startsWith('$ch$ch')) {
+          closerLen = 1;
+        }
+      } else {
+        closerLen = language.matchAutoCloserAtCursor(
+          liveAfterCursor: liveAfter,
+          targetAtCursor: line.substring(colIdx),
+        );
+      }
+    }
+
     if (closerLen > 0) {
       return LineStepOverCloser(
         colIdx + closerLen,
@@ -106,19 +141,18 @@ LineStep planLineStep({
         closerLen,
       );
     }
-    return LineStepTypeChar(line[colIdx]);
+    return LineStepTypeChar(ch);
   }
 
-  // End of line: check if VS Code already auto-closed the next line (e.g. "\n}" or "\n</div>").
-  if (lineIdx + 1 < targetLines.length &&
-      language.isCloserNextLine(
-        nextTargetLine: targetLines[lineIdx + 1],
-        liveAfterCursor: liveAfter,
-      )) {
-    return LineStepSkipAutoClosedNextLine(
-      lineIdx + 1,
-      targetLines[lineIdx + 1].length,
+  // End of line: check if VS Code already auto-closed the next line (e.g. "\n}" or "\n},").
+  if (lineIdx + 1 < targetLines.length) {
+    final nextCol = language.matchCloserNextLineCol(
+      nextTargetLine: targetLines[lineIdx + 1],
+      liveAfterCursor: liveAfter,
     );
+    if (nextCol != null) {
+      return LineStepSkipAutoClosedNextLine(lineIdx + 1, nextCol);
+    }
   }
 
   return const LineStepEndOfLine();
@@ -153,4 +187,3 @@ LineStep planLineStep({
   }
   return (lineIdx: lineIdx, colIdx: colIdx);
 }
-

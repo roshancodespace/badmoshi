@@ -194,38 +194,129 @@ class _KeyboardViewState extends State<KeyboardView> {
     }
   }
 
+  IconData _deviceIcon(int majorClass, bool isConnected) {
+    if (isConnected) return Icons.bluetooth_connected_rounded;
+    // Android BluetoothClass.Device.Major constants: COMPUTER=0x0100, PHONE=0x0200
+    if (majorClass == 0x0200) return Icons.phone_android_rounded;
+    if (majorClass == 0x0100) return Icons.computer_rounded;
+    return Icons.devices_rounded;
+  }
+
+  Future<void> _confirmUnpair(BondedDevice device) async {
+    await _hostDropdownKey.currentState?.closeMenu();
+    if (!mounted) return;
+    final cs = Theme.of(context).colorScheme;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Unpair ${device.name}?'),
+        content: Text(
+          'This removes the Bluetooth pairing on your phone. '
+          'You may also need to forget this device on ${device.name} before re-pairing.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: cs.error,
+              foregroundColor: cs.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Unpair'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final ok = await widget.state.unpairDevice(device.address);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? 'Unpaired ${device.name}'
+              : 'Could not unpair ${device.name} — try Bluetooth settings',
+        ),
+      ),
+    );
+  }
+
   List<DropdownMenuItem<String>> _buildHostItems(
     BuildContext context,
     HidStatus status,
   ) {
     final cs = Theme.of(context).colorScheme;
     final devices = widget.state.bondedDevices;
+    final spoofedName = widget.state.config.spoofedName;
     return [
       for (final d in devices)
         DropdownMenuItem<String>(
           value: d.address,
-          child: Row(
-            children: [
-              Icon(
-                status.deviceAddress == d.address && status.isConnected
-                    ? Icons.bluetooth_connected_rounded
-                    : Icons.computer_rounded,
-                size: 18,
-              ),
-              const SizedBox(width: 10),
-              Expanded(child: Text(d.name, overflow: TextOverflow.ellipsis)),
-            ],
-          ),
-        ),
-      if (devices.isEmpty)
-        DropdownMenuItem<String>(
-          value: '__discoverable__',
-          child: Row(
-            children: [
-              Icon(CupertinoIcons.globe, size: 18, color: cs.primary),
-              const SizedBox(width: 10),
-              const Text('Make discoverable to pair'),
-            ],
+          child: Builder(
+            builder: (_) {
+              final isThisConnected =
+                  status.deviceAddress == d.address && status.isConnected;
+              final subColor = isThisConnected
+                  ? cs.onPrimaryContainer.withValues(alpha: 0.74)
+                  : cs.onSurfaceVariant;
+              return Row(
+                children: [
+                  Icon(
+                    _deviceIcon(d.majorClass, isThisConnected),
+                    size: 22,
+                    color: isThisConnected ? cs.onPrimaryContainer : cs.onSurface,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          d.name,
+                          overflow: TextOverflow.ellipsis,
+                          maxLines: 1,
+                        ),
+                        const SizedBox(height: 1),
+                        Text(
+                          isThisConnected
+                              ? 'Connected · ${d.address}'
+                              : d.address,
+                          overflow: TextOverflow.ellipsis,
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w400,
+                            color: subColor,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    tooltip: 'Unpair ${d.name}',
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 36,
+                      minHeight: 36,
+                    ),
+                    padding: EdgeInsets.zero,
+                    icon: Icon(
+                      Icons.delete_outline_rounded,
+                      size: 20,
+                      color: isThisConnected
+                          ? cs.onPrimaryContainer.withValues(alpha: 0.8)
+                          : cs.onSurfaceVariant,
+                    ),
+                    onPressed: () => unawaited(_confirmUnpair(d)),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       if (status.isConnected)
@@ -233,24 +324,73 @@ class _KeyboardViewState extends State<KeyboardView> {
           value: '__disconnect__',
           child: Row(
             children: [
-              Icon(Icons.link_off_rounded, size: 18, color: cs.error),
-              const SizedBox(width: 10),
+              Icon(Icons.link_off_rounded, size: 22, color: cs.error),
+              const SizedBox(width: 12),
               Text('Disconnect', style: TextStyle(color: cs.error)),
             ],
           ),
         ),
+      DropdownMenuItem<String>(
+        value: '__discoverable__',
+        child: Row(
+          children: [
+            Icon(CupertinoIcons.globe, size: 21, color: cs.primary),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                devices.isEmpty
+                    ? 'Make discoverable to pair'
+                    : 'Make discoverable (pair new)',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+      ),
+      DropdownMenuItem<String>(
+        value: '__rename__',
+        child: Row(
+          children: [
+            Icon(CupertinoIcons.person, size: 21, color: cs.onSurface),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                'Keyboard name · $spoofedName',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+      ),
       DropdownMenuItem<String>(
         value: '__refresh__',
         child: Row(
           children: [
             Icon(
               CupertinoIcons.arrow_counterclockwise,
-              size: 18,
+              size: 20,
               color: cs.onSurfaceVariant,
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 12),
             Text(
               'Refresh paired hosts',
+              style: TextStyle(color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
+      ),
+      DropdownMenuItem<String>(
+        value: '__bt_settings__',
+        child: Row(
+          children: [
+            Icon(
+              Icons.settings_bluetooth_rounded,
+              size: 21,
+              color: cs.onSurfaceVariant,
+            ),
+            const SizedBox(width: 12),
+            Text(
+              'Bluetooth settings',
               style: TextStyle(color: cs.onSurfaceVariant),
             ),
           ],
@@ -418,6 +558,13 @@ class _KeyboardViewState extends State<KeyboardView> {
                   key: _hostDropdownKey,
                   value: status.isConnected ? status.deviceAddress : null,
                   items: _buildHostItems(context, status),
+                  itemPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
+                  itemFontSize: 15.5,
+                  itemMinHeight: 56,
+                  maxMenuHeight: 420,
                   onOpen: () => unawaited(widget.state.refreshBondedDevices()),
                   onChanged: (val) {
                     if (val == null) return;
@@ -425,8 +572,12 @@ class _KeyboardViewState extends State<KeyboardView> {
                       widget.state.disconnectDevice();
                     } else if (val == '__discoverable__') {
                       widget.state.hid.requestDiscoverable();
+                    } else if (val == '__rename__') {
+                      _showSpoofSheet();
                     } else if (val == '__refresh__') {
                       unawaited(widget.state.refreshBtState());
+                    } else if (val == '__bt_settings__') {
+                      widget.state.hid.openBluetoothSettings();
                     } else {
                       widget.state.connectToDevice(val);
                     }

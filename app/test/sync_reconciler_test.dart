@@ -267,5 +267,62 @@ void main() {
       expect((trimStep as LineStepBackspace).count, 2);
       expect(trimStep.newCol, 1);
     });
+
+    test('JSON handles }, after auto-closed } without duplicating braces', () {
+      final json = LanguageProfile.resolve(path: 'package.json');
+      final targetLines = [
+        '{',
+        '  "scripts": {',
+        '    "build": "tsc"',
+        '  },',
+        '  "private": true',
+        '}',
+      ];
+      final live = '{\n  "scripts": {\n    "build": "tsc"\n  }\n}';
+      final step = planLineStep(
+        targetLines: targetLines,
+        lineIdx: 2,
+        colIdx: targetLines[2].length,
+        rawLiveContent: live,
+        rawLiveCursorOffset: '{\n  "scripts": {\n    "build": "tsc"'.length,
+        language: json,
+      );
+      expect(step, isA<LineStepSkipAutoClosedNextLine>());
+      final skip = step as LineStepSkipAutoClosedNextLine;
+      expect(skip.nextLineIdx, 3);
+      expect(skip.nextCol, 3); // right before ','
+    });
+
+    test('JSON escaped quote does not skip over closing quote', () {
+      final json = LanguageProfile.resolve(path: 'tsconfig.json');
+      final target = '  "val": "a\\"b"';
+      final live = '  "val": "a\\"';
+      final step = planLineStep(
+        targetLines: [target],
+        lineIdx: 0,
+        colIdx: '  "val": "a\\'.length,
+        rawLiveContent: live,
+        rawLiveCursorOffset: '  "val": "a\\'.length,
+        language: json,
+      );
+      expect(step, isA<LineStepTypeChar>());
+      expect((step as LineStepTypeChar).char, '"');
+    });
+
+    test('JSON opening quote types instead of skipping single stray quote', () {
+      final json = LanguageProfile.resolve(path: 'package.json');
+      final target = '  "name": "app"';
+      final live = '  "name": "';
+      final step = planLineStep(
+        targetLines: [target],
+        lineIdx: 0,
+        colIdx: '  "name": '.length,
+        rawLiveContent: live,
+        rawLiveCursorOffset: '  "name": '.length,
+        language: json,
+      );
+      expect(step, isA<LineStepTypeChar>());
+      expect((step as LineStepTypeChar).char, '"');
+    });
   });
 }

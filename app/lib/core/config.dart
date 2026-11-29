@@ -201,7 +201,7 @@ class AppConfig {
     this.aiProvider = AiProvider.gemini,
     this.geminiApiKeys = '',
     this.groqApiKeys = '',
-    this.geminiModel = 'gemini-3.8-flash-lite',
+    this.geminiModel = 'gemini-3.5-flash-lite',
     this.groqModel = 'llama-3.3-70b-versatile',
     this.autoExtendQueue = false,
     this.falseStartsEnabled = false,
@@ -431,8 +431,12 @@ class AppConfig {
       ),
       geminiApiKeys: json['geminiApiKeys'] as String? ?? '',
       groqApiKeys: json['groqApiKeys'] as String? ?? '',
-      geminiModel: json['geminiModel'] as String? ?? 'gemini-3.8-flash-lite',
-      groqModel: json['groqModel'] as String? ?? 'llama-3.3-70b-versatile',
+      geminiModel: normalizeGeminiModel(
+        json['geminiModel'] as String? ?? 'gemini-3.5-flash-lite',
+      ),
+      groqModel: normalizeGroqModel(
+        json['groqModel'] as String? ?? 'llama-3.3-70b-versatile',
+      ),
       autoExtendQueue: json['autoExtendQueue'] as bool? ?? false,
       falseStartsEnabled: json['falseStartsEnabled'] as bool? ?? false,
     );

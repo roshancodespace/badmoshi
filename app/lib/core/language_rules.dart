@@ -75,13 +75,26 @@ class LanguageProfile {
 
   static const Set<String> _pythonIds = {'python'};
 
-  static const Set<String> _minimalIds = {'yaml', 'markdown', 'plaintext'};
+  static const Set<String> _jsonIds = {'json', 'jsonc'};
+
+  static const Set<String> _minimalIds = {'yaml', 'markdown', 'plaintext', 'toml', 'ini'};
 
   static LanguageProfile resolve({String? path, String? languageId}) {
     final normalizedId = languageId?.trim().toLowerCase();
     final lang = (normalizedId != null && normalizedId.isNotEmpty)
         ? normalizedId
         : _inferLanguageIdFromPath(path);
+
+    if (_jsonIds.contains(lang)) {
+      return LanguageProfile(
+        id: lang,
+        singleClosers: const {'}', ']', '"', ')'},
+        multiClosers: lang == 'jsonc' ? const ['*/'] : const [],
+        supportsAutoCloseTags: false,
+        supportsDocCommentPrefix: lang == 'jsonc',
+        closerOnlyLines: const {'}', ']', '},', '],', '*/'},
+      );
+    }
 
     if (_markupIds.contains(lang)) {
       return LanguageProfile(
@@ -145,6 +158,8 @@ class LanguageProfile {
       '.ts' || '.mts' || '.cts' => 'typescript',
       '.py' || '.pyw' => 'python',
       '.yml' || '.yaml' => 'yaml',
+      '.toml' => 'toml',
+      '.ini' => 'ini',
       '.md' || '.mdx' => 'markdown',
       '.php' => 'php',
       '.dart' => 'dart',
@@ -187,27 +202,53 @@ class LanguageProfile {
     return 0;
   }
 
+  /// Returns the column on [nextTargetLine] to land on when VS Code already
+  /// auto-closed the next line (e.g. `}` for `}` or `},`), or null otherwise.
+  int? matchCloserNextLineCol({
+    required String nextTargetLine,
+    required String liveAfterCursor,
+  }) {
+    final trimmed = nextTargetLine.trim();
+    if (trimmed.isEmpty) return null;
+
+    final isKnownCloser = closerOnlyLines.contains(trimmed) ||
+        (supportsAutoCloseTags && _closingTagPattern.hasMatch(trimmed));
+    if (!isKnownCloser) return null;
+
+    final nl = liveAfterCursor.indexOf('\n');
+    if (nl == -1) return null;
+    final start = nl + 1;
+    final end = liveAfterCursor.indexOf('\n', start);
+    final nextLiveLine =
+        end == -1 ? liveAfterCursor.substring(start) : liveAfterCursor.substring(start, end);
+    final nextLiveTrimmed = nextLiveLine.trim();
+    if (nextLiveTrimmed == trimmed) {
+      return nextTargetLine.length;
+    }
+
+    // Handle auto-closed `}`/`]`/`)` when target line has trailing `,` or `;` (e.g. `},` in JSON).
+    if (trimmed.length >= 2 &&
+        (trimmed.endsWith(',') || trimmed.endsWith(';'))) {
+      final baseCloser = trimmed.substring(0, trimmed.length - 1);
+      if (nextLiveTrimmed == baseCloser) {
+        final trailingStart = nextTargetLine.lastIndexOf(baseCloser) + baseCloser.length;
+        return trailingStart;
+      }
+    }
+    return null;
+  }
+
   /// Returns true when [nextTargetLine] is a closing line (e.g. `}`, `</div>`)
   /// and VS Code already placed that exact closing line right after `\n`.
   bool isCloserNextLine({
     required String nextTargetLine,
     required String liveAfterCursor,
-  }) {
-    final trimmed = nextTargetLine.trim();
-    if (trimmed.isEmpty) return false;
-
-    final isKnownCloser = closerOnlyLines.contains(trimmed) ||
-        (supportsAutoCloseTags && _closingTagPattern.hasMatch(trimmed));
-    if (!isKnownCloser) return false;
-
-    final nl = liveAfterCursor.indexOf('\n');
-    if (nl == -1) return false;
-    final start = nl + 1;
-    final end = liveAfterCursor.indexOf('\n', start);
-    final nextLiveLine =
-        end == -1 ? liveAfterCursor.substring(start) : liveAfterCursor.substring(start, end);
-    return nextLiveLine.trim() == trimmed;
-  }
+  }) =>
+      matchCloserNextLineCol(
+        nextTargetLine: nextTargetLine,
+        liveAfterCursor: liveAfterCursor,
+      ) !=
+      null;
 
   /// Returns true if [liveTail] consists solely of legitimate VS Code
   /// auto-inserted indentation, doc-comment prefixes, or pending closers
@@ -219,9 +260,11 @@ class LanguageProfile {
     required bool atLineStart,
   }) {
     if (liveTail.isEmpty) return true;
+    if (liveTail.length > 64) return false;
 
     var i = 0;
     var j = 0;
+    var closerCount = 0;
 
     if (atLineStart) {
       if (liveTail.trim().isEmpty && liveTail.length <= 24) {
@@ -266,6 +309,8 @@ class LanguageProfile {
           if (found == -1) return false;
           i += tag.length;
           j = found + tag.length;
+          closerCount++;
+          if (closerCount > 6) return false;
           continue;
         }
       }
@@ -277,17 +322,21 @@ class LanguageProfile {
           if (found == -1) return false;
           i += multi.length;
           j = found + multi.length;
+          closerCount++;
+          if (closerCount > 6) return false;
           matchedMulti = true;
           break;
         }
       }
       if (matchedMulti) continue;
 
-      if (!singleClosers.contains(ch) && ch != ';' && ch != ',') {
+      if (!singleClosers.contains(ch)) {
         return false;
       }
       final found = remainingTarget.indexOf(ch, j);
       if (found == -1) return false;
+      closerCount++;
+      if (closerCount > 6) return false;
       j = found + 1;
       i++;
     }
@@ -295,4 +344,3 @@ class LanguageProfile {
     return true;
   }
 }
-

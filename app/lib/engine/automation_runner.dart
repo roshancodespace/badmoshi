@@ -733,6 +733,7 @@ class AutomationRunner extends ChangeNotifier {
     var stalledPasses = 0;
     String? lastMoveSig;
     var repeatedMoveCount = 0;
+    final seenStates = <String>{};
 
     for (var attempt = 0; attempt < 12; attempt++) {
       if (_stopRequested) return false;
@@ -771,6 +772,13 @@ class AutomationRunner extends ChangeNotifier {
 
       final liveNorm = normalizeEol(active.content ?? '');
       final score = _mismatchScore(expected, liveNorm);
+      final stateKey = '${liveNorm.hashCode}:${active.cursorOffset}:${step.runtimeType}:$score';
+      if (!seenStates.add(stateKey)) {
+        phase = RunnerPhase.paused;
+        statusText = 'Paused — heal loop detected ($filePath)';
+        _notifyThrottled(force: true);
+        return false;
+      }
       if (step is HealMoveCursor) {
         final sig = '${step.line}:${step.col}';
         repeatedMoveCount = sig == lastMoveSig ? repeatedMoveCount + 1 : 1;
@@ -855,6 +863,15 @@ class AutomationRunner extends ChangeNotifier {
           _notifyThrottled();
           await _moveCursorTo(filePath, line, col, humanizer);
 
+          const openerToCloser = {
+            '{': '}',
+            '[': ']',
+            '(': ')',
+            '"': '"',
+            "'": "'",
+            '`': '`',
+          };
+
           for (var i = 0; i < text.length; i++) {
             if (_stopRequested) return false;
             if (!await _waitUntilReady(humanizer)) return false;
@@ -887,14 +904,53 @@ class AutomationRunner extends ChangeNotifier {
                 }
               }
             } else {
+              final expectedCloser = openerToCloser[ch];
+              String? preContent;
+              int? preCursor;
+              if (expectedCloser != null) {
+                await _syncDocFromServer(filePath);
+                final pre = mirror.active;
+                if (pre != null) {
+                  final pNorm = normalizeBufferWithCursor(
+                    pre.content ?? '',
+                    pre.cursorOffset,
+                  );
+                  preContent = pNorm.content;
+                  preCursor = pNorm.cursorOffset;
+                }
+              }
+
               final stroke = charToHid(ch);
               if (stroke != null) {
                 await hid.sendKeyTap(stroke.usage, modifiers: stroke.modifiers);
               }
-              await Future<void>.delayed(
-                Duration(
-                    milliseconds: humanizer.nextHealKeyDelayMs(getConfig())),
-              );
+              if (expectedCloser != null) {
+                await _waitForEvent(
+                    'doc.changed', const Duration(milliseconds: 120));
+                await _syncDocFromServer(filePath);
+                final post = mirror.active;
+                if (post != null && preContent != null && preCursor != null) {
+                  final postNorm = normalizeBufferWithCursor(
+                    post.content ?? '',
+                    post.cursorOffset,
+                  );
+                  // Strip VS Code auto-closed closer via Forward Delete so
+                  // HealInsert never creates stray quotes/brackets or loops.
+                  if (postNorm.content.length == preContent.length + 2 &&
+                      postNorm.cursorOffset == preCursor + 1 &&
+                      postNorm.content[preCursor] == ch &&
+                      postNorm.content[preCursor + 1] == expectedCloser) {
+                    await hid.sendKeyTap(HidSpecialKey.delete);
+                    await _waitForEvent(
+                        'doc.changed', const Duration(milliseconds: 100));
+                  }
+                }
+              } else {
+                await Future<void>.delayed(
+                  Duration(
+                      milliseconds: humanizer.nextHealKeyDelayMs(getConfig())),
+                );
+              }
             }
           }
           await _waitForEvent('doc.changed', const Duration(milliseconds: 160));
@@ -1160,6 +1216,15 @@ class AutomationRunner extends ChangeNotifier {
           await Future<void>.delayed(const Duration(milliseconds: 35));
           await hid.sendKeyTap(HidSpecialKey.end);
           await _waitForEvent('cursor.changed', const Duration(milliseconds: 120));
+          final postSkip = mirror.active;
+          if (postSkip != null && _cursorLineCol(postSkip).line != nextLineIdx) {
+            await hid.sendKeyTap(HidSpecialKey.escape);
+            await Future<void>.delayed(const Duration(milliseconds: 25));
+            await hid.sendKeyTap(HidSpecialKey.down);
+            await Future<void>.delayed(const Duration(milliseconds: 35));
+            await hid.sendKeyTap(HidSpecialKey.end);
+            await _waitForEvent('cursor.changed', const Duration(milliseconds: 120));
+          }
           lineIdx = nextLineIdx;
           colIdx = nextCol;
           currentFileCharsTyped = _charsUpTo(targetLines, lineIdx, colIdx);
@@ -1300,7 +1365,7 @@ class AutomationRunner extends ChangeNotifier {
               char == "'" ||
               char == '>') {
             await _waitForEvent(
-                'doc.changed', const Duration(milliseconds: 130));
+                'doc.changed', const Duration(milliseconds: 180));
           }
 
           final remaining = delayMs - sw.elapsedMilliseconds;

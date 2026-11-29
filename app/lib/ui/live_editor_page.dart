@@ -1,20 +1,40 @@
 import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:material_ui/material_ui.dart';
+
 import '../app_state.dart';
+import '../core/buffer_diff.dart';
 import '../core/editor_mirror.dart';
 import '../core/zip_filter.dart';
+import 'widgets/m3e_button.dart';
+import 'widgets/m3e_dropdown.dart';
 import 'widgets/m3e_split_button.dart';
 import 'widgets/minimized_player_orb.dart';
 
 Future<void> openLiveEditor(BuildContext context, AppState state) {
   return Navigator.of(context).push<void>(
-    MaterialPageRoute<void>(
-      builder: (_) => LiveEditorPage(state: state),
-    ),
+    MaterialPageRoute<void>(builder: (_) => LiveEditorPage(state: state)),
   );
+}
+
+enum _LineDiffKind { none, whitespace, ahead, mismatch }
+
+class _LineDiffInfo {
+  final _LineDiffKind kind;
+  final int matchedLen;
+  final int diffEnd;
+  final String? mirrorLine;
+
+  const _LineDiffInfo({
+    required this.kind,
+    required this.matchedLen,
+    required this.diffEnd,
+    this.mirrorLine,
+  });
 }
 
 class LiveEditorPage extends StatefulWidget {
@@ -28,22 +48,26 @@ class LiveEditorPage extends StatefulWidget {
 
 class _LiveEditorPageState extends State<LiveEditorPage>
     with SingleTickerProviderStateMixin {
-  static const double _lineExtent = 22.0;
+  static const Set<String> _autoClosers = {'"', "'", '`', '}', ']', ')'};
 
   final ScrollController _verticalCtrl = ScrollController();
   late final AnimationController _cursorBlink;
   String? _selectedPath;
   bool _followActive = true;
-  bool _wrapLines = false;
+  bool _wrapLines = true;
+  bool _showDiffDetails = true;
+  double _fontSize = 12.5;
   int _lastScrolledLine = -1;
+  int _diffJumpCursor = -1;
 
   // Cached line splits & offsets to avoid O(N) string splitting on every typed char.
-  String? _cachedTargetText;
+  String? _cachedTargetRaw;
+  String _cachedTargetNorm = '';
   List<String> _cachedTargetLines = const [''];
   List<int> _cachedLineStarts = const [0];
   int _cachedMaxLineChars = 80;
 
-  String? _cachedMirrorText;
+  String? _cachedMirrorRaw;
   List<String>? _cachedMirrorLines;
 
   @override
@@ -53,7 +77,8 @@ class _LiveEditorPageState extends State<LiveEditorPage>
       vsync: this,
       duration: const Duration(milliseconds: 560),
     )..repeat(reverse: true);
-    _selectedPath = widget.state.runner.currentFilePath ??
+    _selectedPath =
+        widget.state.runner.currentFilePath ??
         widget.state.project?.selectedFiles.firstOrNull?.path ??
         widget.state.project?.allFiles.firstOrNull?.path;
   }
@@ -92,10 +117,12 @@ class _LiveEditorPageState extends State<LiveEditorPage>
     return normDoc == normFile || normDoc.endsWith('/$normFile');
   }
 
-  void _ensureTargetLinesCached(String targetText) {
-    if (identical(_cachedTargetText, targetText)) return;
-    _cachedTargetText = targetText;
-    final lines = targetText.split('\n');
+  void _ensureTargetLinesCached(String rawTargetText) {
+    if (identical(_cachedTargetRaw, rawTargetText)) return;
+    _cachedTargetRaw = rawTargetText;
+    final norm = normalizeEol(rawTargetText);
+    _cachedTargetNorm = norm;
+    final lines = norm.split('\n');
     final starts = List<int>.filled(lines.length, 0);
     var running = 0;
     var maxChars = 40;
@@ -110,33 +137,136 @@ class _LiveEditorPageState extends State<LiveEditorPage>
     _cachedMaxLineChars = maxChars;
   }
 
-  List<String>? _getMirrorLinesCached(String? mirrorText) {
-    if (mirrorText == null) {
-      _cachedMirrorText = null;
+  List<String>? _getMirrorLinesCached(String? rawMirrorText) {
+    if (rawMirrorText == null) {
+      _cachedMirrorRaw = null;
       _cachedMirrorLines = null;
       return null;
     }
-    if (!identical(_cachedMirrorText, mirrorText)) {
-      _cachedMirrorText = mirrorText;
-      _cachedMirrorLines = mirrorText.split('\n');
+    if (!identical(_cachedMirrorRaw, rawMirrorText)) {
+      _cachedMirrorRaw = rawMirrorText;
+      _cachedMirrorLines = normalizeEol(rawMirrorText).split('\n');
     }
     return _cachedMirrorLines;
   }
 
-  void _maybeAutoScroll(int cursorLine) {
-    if (!_followActive || cursorLine < 0 || cursorLine == _lastScrolledLine) {
-      return;
+  static bool _isHarmlessPendingTail(String tail) {
+    if (tail.trim().isEmpty) return true;
+    for (var i = 0; i < tail.length; i++) {
+      final ch = tail[i];
+      if (ch != ' ' && ch != '\t' && !_autoClosers.contains(ch)) {
+        return false;
+      }
     }
-    _lastScrolledLine = cursorLine;
+    return true;
+  }
+
+  _LineDiffInfo _classifyLineDiff({
+    required String targetLine,
+    required int typedLen,
+    required String? mirrorLine,
+    required bool isCursorLine,
+  }) {
+    if (mirrorLine == null) {
+      return _LineDiffInfo(
+        kind: _LineDiffKind.none,
+        matchedLen: typedLen,
+        diffEnd: typedLen,
+      );
+    }
+
+    var common = 0;
+    final limit = mirrorLine.length < targetLine.length
+        ? mirrorLine.length
+        : targetLine.length;
+    while (common < limit &&
+        mirrorLine.codeUnitAt(common) == targetLine.codeUnitAt(common)) {
+      common++;
+    }
+
+    if (mirrorLine.length == common && targetLine.length == common) {
+      return _LineDiffInfo(
+        kind: _LineDiffKind.none,
+        matchedLen: common,
+        diffEnd: common,
+        mirrorLine: mirrorLine,
+      );
+    }
+
+    // Mirror is simply shorter (typer hasn't typed the rest of this line yet).
+    if (mirrorLine.length == common && targetLine.length > common) {
+      return _LineDiffInfo(
+        kind: _LineDiffKind.none,
+        matchedLen: common,
+        diffEnd: common,
+        mirrorLine: mirrorLine,
+      );
+    }
+
+    // Mirror matches the entire target line and has extra text after it.
+    if (common == targetLine.length && mirrorLine.length > targetLine.length) {
+      final extra = mirrorLine.substring(common);
+      if (isCursorLine && _isHarmlessPendingTail(extra)) {
+        return _LineDiffInfo(
+          kind: _LineDiffKind.none,
+          matchedLen: common,
+          diffEnd: common,
+          mirrorLine: mirrorLine,
+        );
+      }
+      return _LineDiffInfo(
+        kind: _LineDiffKind.ahead,
+        matchedLen: common,
+        diffEnd: common,
+        mirrorLine: mirrorLine,
+      );
+    }
+
+    final extraMirrorTail = mirrorLine.substring(common);
+    if (isCursorLine && _isHarmlessPendingTail(extraMirrorTail)) {
+      return _LineDiffInfo(
+        kind: _LineDiffKind.none,
+        matchedLen: common,
+        diffEnd: common,
+        mirrorLine: mirrorLine,
+      );
+    }
+
+    // Distinguish pure whitespace / indentation drift from content mismatch.
+    if (mirrorLine.trim() == targetLine.trim() ||
+        (mirrorLine.trim().isEmpty && targetLine.trim().isEmpty) ||
+        targetLine.trimLeft().startsWith(mirrorLine.trimLeft())) {
+      return _LineDiffInfo(
+        kind: _LineDiffKind.whitespace,
+        matchedLen: common,
+        diffEnd: mirrorLine.length.clamp(common, targetLine.length),
+        mirrorLine: mirrorLine,
+      );
+    }
+
+    return _LineDiffInfo(
+      kind: _LineDiffKind.mismatch,
+      matchedLen: common,
+      diffEnd: mirrorLine.length.clamp(common, targetLine.length),
+      mirrorLine: mirrorLine,
+    );
+  }
+
+  void _scrollToLine(int line, {bool force = false}) {
+    if (line < 0) return;
+    if (!force && line == _lastScrolledLine) return;
+    _lastScrolledLine = line;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_verticalCtrl.hasClients) return;
       final viewport = _verticalCtrl.position.viewportDimension;
-      final targetOffset =
-          (cursorLine * _lineExtent - viewport * 0.36).clamp(
-        0.0,
-        _verticalCtrl.position.maxScrollExtent,
-      );
-      if ((_verticalCtrl.offset - targetOffset).abs() > 28) {
+      final totalLines = _cachedTargetLines.length.clamp(1, 1000000);
+      final maxExtent = _verticalCtrl.position.maxScrollExtent;
+      final ratio = (line / totalLines).clamp(0.0, 1.0);
+      final estimated = _wrapLines
+          ? ratio * (maxExtent + viewport)
+          : line * (_fontSize * 1.55);
+      final targetOffset = (estimated - viewport * 0.36).clamp(0.0, maxExtent);
+      if (force || (_verticalCtrl.offset - targetOffset).abs() > 36) {
         _verticalCtrl.animateTo(
           targetOffset,
           duration: const Duration(milliseconds: 240),
@@ -144,6 +274,14 @@ class _LiveEditorPageState extends State<LiveEditorPage>
         );
       }
     });
+  }
+
+  Future<void> _copyFile(ProjectFile file) async {
+    await Clipboard.setData(ClipboardData(text: file.content));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Copied ${file.path.split('/').last}')),
+    );
   }
 
   @override
@@ -162,321 +300,617 @@ class _LiveEditorPageState extends State<LiveEditorPage>
         final hasMirror =
             file != null && _mirrorMatchesFile(mirrorDoc, file.path);
 
-        final targetText = file?.content ?? '';
-        _ensureTargetLinesCached(targetText);
-        final mirrorLines = _getMirrorLinesCached(hasMirror ? mirrorDoc!.content : null);
+        final rawTargetText = file?.content ?? '';
+        _ensureTargetLinesCached(rawTargetText);
+        final targetText = _cachedTargetNorm;
+        final mirrorLines = _getMirrorLinesCached(
+          hasMirror ? mirrorDoc!.content : null,
+        );
 
         final typedOffset = file == null
             ? 0
             : (file.path == runner.currentFilePath
-                    ? runner.currentFileCharsTyped
-                    : state.progress.completedPaths.contains(file.path)
-                        ? targetText.length
-                        : (state.progress.fileOffsets[file.path] ?? 0))
-                .clamp(0, targetText.length);
+                      ? runner.currentFileCharsTyped
+                      : state.progress.completedPaths.contains(file.path)
+                      ? targetText.length
+                      : (state.progress.fileOffsets[file.path] ?? 0))
+                  .clamp(0, targetText.length);
 
-        final EditorPos cursorPos = hasMirror &&
-                mirrorDoc!.selections.isNotEmpty
+        final EditorPos cursorPos =
+            hasMirror && mirrorDoc!.selections.isNotEmpty
             ? mirrorDoc.selections.first.active
             : offsetToPos(targetText, typedOffset);
 
         final isActiveFile =
-            file != null && runner.isRunning && runner.currentFilePath == file.path;
-        if (isActiveFile) {
-          _maybeAutoScroll(cursorPos.line);
+            file != null &&
+            runner.isRunning &&
+            runner.currentFilePath == file.path;
+        if (isActiveFile && _followActive) {
+          _scrollToLine(cursorPos.line);
+        }
+
+        // Precompute diff classifications for visible/typed lines
+        final mismatchLines = <int>[];
+        var whitespaceDiffCount = 0;
+        var aheadLineCount = 0;
+        if (mirrorLines != null) {
+          final maxCheck = cursorPos.line.clamp(
+            0,
+            _cachedTargetLines.length - 1,
+          );
+          for (var i = 0; i <= maxCheck; i++) {
+            final mLine = i < mirrorLines.length ? mirrorLines[i] : null;
+            if (mLine == null) continue;
+            final info = _classifyLineDiff(
+              targetLine: _cachedTargetLines[i],
+              typedLen: (typedOffset - _cachedLineStarts[i]).clamp(
+                0,
+                _cachedTargetLines[i].length,
+              ),
+              mirrorLine: mLine,
+              isCursorLine: (isActiveFile || hasMirror) && cursorPos.line == i,
+            );
+            switch (info.kind) {
+              case _LineDiffKind.mismatch:
+                mismatchLines.add(i);
+              case _LineDiffKind.whitespace:
+                whitespaceDiffCount++;
+              case _LineDiffKind.ahead:
+                aheadLineCount++;
+              case _LineDiffKind.none:
+                break;
+            }
+          }
         }
 
         final pct = runner.totalCharsTarget > 0
             ? (runner.totalCharsTyped / runner.totalCharsTarget).clamp(0.0, 1.0)
             : 0.0;
+        final filePct = targetText.isNotEmpty
+            ? ((typedOffset / targetText.length) * 100).round().clamp(0, 100)
+            : 0;
 
         return Scaffold(
-          appBar: AppBar(
-            titleSpacing: 0,
-            title: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Live editor',
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
-                ),
-                if (file != null)
-                  Text(
-                    file.path,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: cs.onSurfaceVariant,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-              ],
-            ),
-            actions: [
-              Padding(
-                padding: const EdgeInsets.only(right: 4),
-                child: FilterChip(
-                  selected: _followActive,
-                  showCheckmark: false,
-                  avatar: Icon(
-                    _followActive
-                        ? CupertinoIcons.location_fill
-                        : CupertinoIcons.location,
-                    size: 14,
-                    color: _followActive ? cs.onPrimaryContainer : cs.onSurfaceVariant,
-                  ),
-                  label: const Text('Follow', style: TextStyle(fontSize: 12)),
-                  onSelected: (v) {
-                    setState(() {
-                      _followActive = v;
-                      _lastScrolledLine = -1;
-                    });
-                  },
-                ),
-              ),
-              IconButton(
-                tooltip: _wrapLines ? 'Horizontal scroll' : 'Wrap lines',
-                icon: Icon(
-                  _wrapLines ? Icons.wrap_text_rounded : Icons.notes_rounded,
-                ),
-                onPressed: () => setState(() => _wrapLines = !_wrapLines),
-              ),
-            ],
-          ),
-          body: file == null
-              ? Center(
-                  child: Text(
-                    'No files loaded to inspect.',
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                )
-              : Column(
-                  children: [
-                    // File switcher tabs
-                    SizedBox(
-                      height: 46,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 4),
-                        itemCount: files.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 8),
-                        itemBuilder: (context, index) {
-                          final f = files[index];
-                          final selected = f.path == file.path;
-                          final isCurrent = runner.isRunning &&
-                              runner.currentFilePath == f.path;
-                          final isDone =
-                              state.progress.completedPaths.contains(f.path);
-                          final fName = f.path.split('/').last;
-                          return ChoiceChip(
-                            selected: selected,
-                            showCheckmark: false,
-                            avatar: isCurrent
-                                ? Icon(
-                                    CupertinoIcons.bolt_fill,
-                                    size: 13,
-                                    color: selected
-                                        ? cs.onSecondaryContainer
-                                        : cs.primary,
-                                  )
-                                : isDone
-                                    ? const Icon(
-                                        CupertinoIcons.check_mark_circled_solid,
-                                        size: 14,
-                                        color: Colors.green,
-                                      )
-                                    : null,
-                            label: Text(
-                              fName,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: selected || isCurrent
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                              ),
-                            ),
-                            onSelected: (_) {
-                              setState(() {
-                                _selectedPath = f.path;
-                                if (runner.isRunning &&
-                                    f.path != runner.currentFilePath) {
-                                  _followActive = false;
-                                }
-                              });
-                            },
-                          );
-                        },
-                      ),
-                    ),
-                    // Sync/cursor info strip
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 16, vertical: 6),
-                      color: cs.surfaceContainerLow,
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: hasMirror
-                                  ? Colors.green
-                                  : isActiveFile
-                                      ? cs.primary
-                                      : cs.outline,
-                            ),
-                          ),
-                          const SizedBox(width: 7),
-                          Expanded(
-                            child: Text(
-                              hasMirror
-                                  ? 'Live VS Code mirror · Ln ${cursorPos.line + 1}, Col ${cursorPos.character + 1}'
-                                  : isActiveFile
-                                      ? 'Active target · Ln ${cursorPos.line + 1}, Col ${cursorPos.character + 1}'
-                                      : 'Inspecting ${file.lineCount} lines · ${file.content.length} chars',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: cs.onSurfaceVariant,
-                              ),
-                            ),
-                          ),
-                          if (file.content.isNotEmpty)
-                            Text(
-                              '${((typedOffset / file.content.length) * 100).round()}%',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures()
-                                ],
-                                color: cs.primary,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    // Code viewport
-                    Expanded(
-                      child: Container(
-                        color: isDark
-                            ? const Color(0xFF0B0E14)
-                            : cs.surfaceContainerLowest,
-                        child: _LiveCodeViewport(
-                          targetLines: _cachedTargetLines,
-                          lineStarts: _cachedLineStarts,
-                          maxLineChars: _cachedMaxLineChars,
-                          mirrorLines: mirrorLines,
-                          typedOffset: typedOffset,
-                          cursorPos: cursorPos,
-                          showCursor: isActiveFile || hasMirror,
-                          cursorAnim: _cursorBlink,
-                          wrapLines: _wrapLines,
-                          lineExtent: _lineExtent,
-                          verticalController: _verticalCtrl,
+          backgroundColor: cs.surface,
+          body: SafeArea(
+            bottom: false,
+            child: file == null
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          CupertinoIcons.doc_text,
+                          size: 36,
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.5),
                         ),
-                      ),
+                        const SizedBox(height: 10),
+                        Text(
+                          'No files loaded to inspect.',
+                          style: Theme.of(context).textTheme.bodyMedium
+                              ?.copyWith(color: cs.onSurfaceVariant),
+                        ),
+                      ],
                     ),
-                    // Bottom live controls
-                    if (runner.isRunning)
-                      SafeArea(
-                        top: false,
-                        child: Container(
-                          padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-                          decoration: BoxDecoration(
-                            color: cs.surfaceContainerHigh,
-                            border: Border(
-                              top: BorderSide(
-                                color: cs.outlineVariant.withValues(alpha: 0.4),
-                              ),
+                  )
+                : Column(
+                    children: [
+                      // Clean borderless top bar
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(8, 8, 14, 6),
+                        child: Row(
+                          children: [
+                            IconButton(
+                              icon: const Icon(CupertinoIcons.back),
+                              onPressed: () => Navigator.of(context).pop(),
                             ),
-                          ),
-                          child: Row(
-                            children: [
-                              M3eScallopedOrb(
-                                size: 38,
-                                progress:
-                                    runner.totalCharsTarget > 0 ? pct : null,
-                                spinning: !runner.isPaused,
-                                child: Text(
-                                  '${(pct * 100).round()}%',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w800,
-                                    color: cs.onPrimaryContainer,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      runner.statusText,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w700,
-                                        color: cs.onSurface,
-                                      ),
-                                    ),
-                                    Text(
-                                      '${runner.liveWpm} WPM · File ${runner.currentFileIndex + 1}/${runner.totalFiles}',
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        color: cs.onSurfaceVariant,
-                                        fontFeatures: const [
-                                          FontFeature.tabularFigures()
+                            Expanded(
+                              child: M3eDropdown<String>(
+                                value: file.path,
+                                hint: file.path.split('/').last,
+                                items: [
+                                  for (final f in files)
+                                    DropdownMenuItem<String>(
+                                      value: f.path,
+                                      child: Row(
+                                        children: [
+                                          Icon(
+                                            runner.isRunning &&
+                                                    runner.currentFilePath ==
+                                                        f.path
+                                                ? CupertinoIcons.bolt_fill
+                                                : state.progress.completedPaths
+                                                      .contains(f.path)
+                                                ? CupertinoIcons
+                                                      .check_mark_circled_solid
+                                                : CupertinoIcons.doc_text,
+                                            size: 16,
+                                            color:
+                                                runner.isRunning &&
+                                                    runner.currentFilePath ==
+                                                        f.path
+                                                ? cs.primary
+                                                : state.progress.completedPaths
+                                                      .contains(f.path)
+                                                ? (isDark
+                                                      ? const Color(0xFF5AE4A7)
+                                                      : const Color(0xFF0E7C53))
+                                                : cs.onSurfaceVariant,
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Text(
+                                              f.path,
+                                              overflow: TextOverflow.ellipsis,
+                                              maxLines: 1,
+                                            ),
+                                          ),
                                         ],
                                       ),
                                     ),
-                                  ],
+                                ],
+                                onChanged: (nextPath) {
+                                  if (nextPath == null) return;
+                                  setState(() {
+                                    _selectedPath = nextPath;
+                                    _diffJumpCursor = -1;
+                                    if (runner.isRunning &&
+                                        nextPath != runner.currentFilePath) {
+                                      _followActive = false;
+                                    }
+                                  });
+                                },
+                                triggerBuilder: (context, isOpen, toggle) =>
+                                    Material(
+                                      color: cs.surfaceContainerLow,
+                                      borderRadius: BorderRadius.circular(18),
+                                      clipBehavior: Clip.antiAlias,
+                                      child: InkWell(
+                                        onTap: files.length > 1 ? toggle : null,
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 14,
+                                            vertical: 9,
+                                          ),
+                                          child: Row(
+                                            children: [
+                                              Expanded(
+                                                child: Column(
+                                                  crossAxisAlignment:
+                                                      CrossAxisAlignment.start,
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    Text(
+                                                      file.path.split('/').last,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 15,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                        letterSpacing: -0.2,
+                                                        color: cs.onSurface,
+                                                      ),
+                                                    ),
+                                                    Text(
+                                                      file.path,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 11,
+                                                        color:
+                                                            cs.onSurfaceVariant,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                              if (files.length > 1) ...[
+                                                const SizedBox(width: 6),
+                                                AnimatedRotation(
+                                                  turns: isOpen ? 0.5 : 0.0,
+                                                  duration: const Duration(
+                                                    milliseconds: 180,
+                                                  ),
+                                                  child: Icon(
+                                                    CupertinoIcons.chevron_down,
+                                                    size: 15,
+                                                    color: cs.onSurfaceVariant,
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            M3eButton(
+                              variant: _followActive
+                                  ? M3eButtonVariant.tonal
+                                  : M3eButtonVariant.text,
+                              size: M3eButtonSize.small,
+                              icon: _followActive
+                                  ? CupertinoIcons.location_fill
+                                  : CupertinoIcons.location,
+                              label: 'Follow',
+                              onPressed: () {
+                                setState(() {
+                                  _followActive = !_followActive;
+                                  _lastScrolledLine = -1;
+                                });
+                                if (_followActive) {
+                                  _scrollToLine(cursorPos.line, force: true);
+                                }
+                              },
+                            ),
+                            const SizedBox(width: 4),
+                            M3eDropdown<String>(
+                              value: null,
+                              isExpanded: false,
+                              onChanged: (action) {
+                                switch (action) {
+                                  case 'jump_cursor':
+                                    _scrollToLine(cursorPos.line, force: true);
+                                  case 'wrap':
+                                    setState(() => _wrapLines = !_wrapLines);
+                                  case 'diff':
+                                    setState(
+                                      () =>
+                                          _showDiffDetails = !_showDiffDetails,
+                                    );
+                                  case 'font_up':
+                                    setState(
+                                      () => _fontSize = (_fontSize + 1.0).clamp(
+                                        10.5,
+                                        18.0,
+                                      ),
+                                    );
+                                  case 'font_down':
+                                    setState(
+                                      () => _fontSize = (_fontSize - 1.0).clamp(
+                                        10.5,
+                                        18.0,
+                                      ),
+                                    );
+                                  case 'copy':
+                                    unawaited(_copyFile(file));
+                                }
+                              },
+                              items: [
+                                const DropdownMenuItem(
+                                  value: 'jump_cursor',
+                                  child: Text('Jump to cursor'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'wrap',
+                                  child: Text(
+                                    _wrapLines
+                                        ? 'Disable line wrap'
+                                        : 'Enable line wrap',
+                                  ),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'diff',
+                                  child: Text(
+                                    _showDiffDetails
+                                        ? 'Hide inline diff'
+                                        : 'Show inline diff',
+                                  ),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'font_up',
+                                  child: Text(
+                                    'Increase font (${_fontSize.round()}pt)',
+                                  ),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'font_down',
+                                  child: Text(
+                                    'Decrease font (${_fontSize.round()}pt)',
+                                  ),
+                                ),
+                                const DropdownMenuItem(
+                                  value: 'copy',
+                                  child: Text('Copy file contents'),
+                                ),
+                              ],
+                              triggerBuilder: (context, isOpen, toggle) =>
+                                  Material(
+                                    color: isOpen
+                                        ? cs.primaryContainer
+                                        : cs.surfaceContainerLow,
+                                    borderRadius: BorderRadius.circular(18),
+                                    clipBehavior: Clip.antiAlias,
+                                    child: InkWell(
+                                      onTap: toggle,
+                                      child: SizedBox(
+                                        width: 40,
+                                        height: 40,
+                                        child: Icon(
+                                          CupertinoIcons.slider_horizontal_3,
+                                          size: 18,
+                                          color: isOpen
+                                              ? cs.onPrimaryContainer
+                                              : cs.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      // Clean borderless status strip (same tonal language as AutoTyperView)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: cs.surfaceContainerLow,
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: mismatchLines.isNotEmpty
+                                      ? cs.error
+                                      : hasMirror
+                                      ? (isDark
+                                            ? const Color(0xFF5AE4A7)
+                                            : const Color(0xFF0E7C53))
+                                      : isActiveFile
+                                      ? cs.primary
+                                      : cs.outline,
                                 ),
                               ),
-                              M3eSplitActionRow(
-                                expand: false,
-                                height: 38,
-                                items: [
-                                  if (runner.totalFiles > 1)
-                                    M3eActionButtonItem(
-                                      icon: CupertinoIcons.forward_end_fill,
-                                      label: '',
-                                      onTap: () => runner.skipCurrentFile(),
-                                    ),
-                                  M3eActionButtonItem(
-                                    icon: runner.isPaused
-                                        ? CupertinoIcons.play_fill
-                                        : CupertinoIcons.pause_fill,
-                                    label: '',
-                                    primary: true,
-                                    onTap: () => runner.isPaused
-                                        ? runner.resume()
-                                        : runner.pause(),
+                              const SizedBox(width: 9),
+                              Expanded(
+                                child: Text(
+                                  _statusLabel(
+                                    hasMirror: hasMirror,
+                                    isActiveFile: isActiveFile,
+                                    cursorPos: cursorPos,
+                                    file: file,
+                                    mismatchCount: mismatchLines.length,
+                                    whitespaceDiffCount: whitespaceDiffCount,
+                                    aheadLineCount: aheadLineCount,
                                   ),
-                                  M3eActionButtonItem(
-                                    icon: CupertinoIcons.stop_fill,
-                                    label: '',
-                                    onTap: () => runner.stop(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: mismatchLines.isNotEmpty
+                                        ? cs.error
+                                        : cs.onSurfaceVariant,
                                   ),
-                                ],
+                                ),
+                              ),
+                              if (mismatchLines.isNotEmpty) ...[
+                                const SizedBox(width: 6),
+                                M3eButton.tonal(
+                                  size: M3eButtonSize.small,
+                                  label: 'Next diff',
+                                  onPressed: () {
+                                    setState(() {
+                                      _followActive = false;
+                                      _diffJumpCursor =
+                                          (_diffJumpCursor + 1) %
+                                          mismatchLines.length;
+                                    });
+                                    _scrollToLine(
+                                      mismatchLines[_diffJumpCursor],
+                                      force: true,
+                                    );
+                                  },
+                                ),
+                              ],
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: cs.primaryContainer,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  '$filePct%',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                    color: cs.onPrimaryContainer,
+                                  ),
+                                ),
                               ),
                             ],
                           ),
                         ),
                       ),
-                  ],
-                ),
+
+                      // Clean borderless code viewport
+                      Expanded(
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            14,
+                            0,
+                            14,
+                            runner.isRunning ? 8 : 14,
+                          ),
+                          child: Container(
+                            clipBehavior: Clip.antiAlias,
+                            decoration: BoxDecoration(
+                              color: isDark
+                                  ? const Color(0xFF0B0E14)
+                                  : cs.surfaceContainerLowest,
+                              borderRadius: BorderRadius.circular(22),
+                            ),
+                            child: _LiveCodeViewport(
+                              targetLines: _cachedTargetLines,
+                              lineStarts: _cachedLineStarts,
+                              maxLineChars: _cachedMaxLineChars,
+                              mirrorLines: mirrorLines,
+                              typedOffset: typedOffset,
+                              cursorPos: cursorPos,
+                              showCursor: isActiveFile || hasMirror,
+                              cursorAnim: _cursorBlink,
+                              wrapLines: _wrapLines,
+                              showDiffDetails: _showDiffDetails,
+                              fontSize: _fontSize,
+                              classifyDiff: _classifyLineDiff,
+                              verticalController: _verticalCtrl,
+                            ),
+                          ),
+                        ),
+                      ),
+
+                      // Bottom live controls (M3E Expressive flat dock, no border)
+                      if (runner.isRunning)
+                        SafeArea(
+                          top: false,
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                            child: Container(
+                              padding: const EdgeInsets.fromLTRB(
+                                12,
+                                10,
+                                12,
+                                10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: cs.surfaceContainerHigh,
+                                borderRadius: BorderRadius.circular(26),
+                              ),
+                              child: Row(
+                                children: [
+                                  M3eScallopedOrb(
+                                    size: 40,
+                                    progress: runner.totalCharsTarget > 0
+                                        ? pct
+                                        : null,
+                                    spinning: !runner.isPaused,
+                                    child: Text(
+                                      '${(pct * 100).round()}%',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: cs.onPrimaryContainer,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          runner.statusText,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700,
+                                            color: cs.onSurface,
+                                          ),
+                                        ),
+                                        Text(
+                                          '${runner.liveWpm} WPM · File ${runner.currentFileIndex + 1}/${runner.totalFiles}',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: cs.onSurfaceVariant,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  M3eSplitActionRow(
+                                    expand: false,
+                                    height: 38,
+                                    items: [
+                                      if (runner.totalFiles > 1)
+                                        M3eActionButtonItem(
+                                          icon: CupertinoIcons.forward_end_fill,
+                                          label: '',
+                                          onTap: () => runner.skipCurrentFile(),
+                                        ),
+                                      M3eActionButtonItem(
+                                        icon: runner.isPaused
+                                            ? CupertinoIcons.play_fill
+                                            : CupertinoIcons.pause_fill,
+                                        label: '',
+                                        primary: true,
+                                        onTap: () => runner.isPaused
+                                            ? runner.resume()
+                                            : runner.pause(),
+                                      ),
+                                      M3eActionButtonItem(
+                                        icon: CupertinoIcons.stop_fill,
+                                        label: '',
+                                        onTap: () => runner.stop(),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+          ),
         );
       },
     );
+  }
+
+  String _statusLabel({
+    required bool hasMirror,
+    required bool isActiveFile,
+    required EditorPos cursorPos,
+    required ProjectFile file,
+    required int mismatchCount,
+    required int whitespaceDiffCount,
+    required int aheadLineCount,
+  }) {
+    if (mismatchCount > 0) {
+      return '$mismatchCount line${mismatchCount == 1 ? '' : 's'} drifted · Ln ${cursorPos.line + 1}';
+    }
+    if (hasMirror) {
+      if (aheadLineCount > 0) {
+        return 'Extra editor text ($aheadLineCount ln) · Ln ${cursorPos.line + 1}, Col ${cursorPos.character + 1}';
+      }
+      if (whitespaceDiffCount > 0) {
+        return 'Indent synced · Ln ${cursorPos.line + 1}, Col ${cursorPos.character + 1}';
+      }
+      return 'Live mirror · Ln ${cursorPos.line + 1}, Col ${cursorPos.character + 1}';
+    }
+    if (isActiveFile) {
+      return 'Target cursor · Ln ${cursorPos.line + 1}, Col ${cursorPos.character + 1}';
+    }
+    return '${file.lineCount} lines · ${file.content.length} chars';
   }
 }
 
@@ -490,7 +924,15 @@ class _LiveCodeViewport extends StatelessWidget {
   final bool showCursor;
   final Animation<double> cursorAnim;
   final bool wrapLines;
-  final double lineExtent;
+  final bool showDiffDetails;
+  final double fontSize;
+  final _LineDiffInfo Function({
+    required String targetLine,
+    required int typedLen,
+    required String? mirrorLine,
+    required bool isCursorLine,
+  })
+  classifyDiff;
   final ScrollController verticalController;
 
   const _LiveCodeViewport({
@@ -503,57 +945,70 @@ class _LiveCodeViewport extends StatelessWidget {
     required this.showCursor,
     required this.cursorAnim,
     required this.wrapLines,
-    required this.lineExtent,
+    required this.showDiffDetails,
+    required this.fontSize,
+    required this.classifyDiff,
     required this.verticalController,
   });
 
   @override
   Widget build(BuildContext context) {
-    final gutterWidth =
-        (targetLines.length.toString().length * 9.0 + 18.0).clamp(34.0, 62.0);
+    final gutterWidth = (targetLines.length.toString().length * 8.5 + 16.0)
+        .clamp(32.0, 58.0);
     final baseStyle = GoogleFonts.jetBrainsMono(
-      fontSize: 12.5,
-      height: 1.55,
+      fontSize: fontSize,
+      height: 1.5,
     );
 
     Widget listView = ListView.builder(
       controller: verticalController,
-      padding: const EdgeInsets.symmetric(vertical: 10),
-      itemExtent: wrapLines ? null : lineExtent,
+      padding: const EdgeInsets.symmetric(vertical: 12),
       itemCount: targetLines.length,
       itemBuilder: (context, idx) {
         final line = targetLines[idx];
         final lineStart = lineStarts[idx];
         final lineTypedLen = (typedOffset - lineStart).clamp(0, line.length);
-        final mirrorLine = (mirrorLines != null && idx < mirrorLines!.length)
+        final mirrorLine =
+            (mirrorLines != null &&
+                idx < mirrorLines!.length &&
+                idx <= cursorPos.line)
             ? mirrorLines![idx]
             : null;
         final isCursorLine = showCursor && cursorPos.line == idx;
+        final diff = classifyDiff(
+          targetLine: line,
+          typedLen: lineTypedLen,
+          mirrorLine: mirrorLine,
+          isCursorLine: isCursorLine,
+        );
 
         return _CodeLineRow(
           lineNumber: idx + 1,
           gutterWidth: gutterWidth,
           targetLine: line,
-          mirrorLine: mirrorLine,
-          typedLen: lineTypedLen,
+          diff: diff,
           cursorCol: isCursorLine ? cursorPos.character : -1,
           cursorAnim: cursorAnim,
           baseStyle: baseStyle,
           wrapLines: wrapLines,
+          showDiffDetails: showDiffDetails,
         );
       },
     );
 
     if (!wrapLines) {
-      final minWidth = MediaQuery.of(context).size.width;
+      final minWidth = (MediaQuery.of(context).size.width - 28).clamp(
+        200.0,
+        4000.0,
+      );
       final contentWidth =
-          (maxLineChars * 7.8 + gutterWidth + 64.0).clamp(minWidth, 6000.0);
+          (maxLineChars * (fontSize * 0.62) + gutterWidth + 48.0).clamp(
+            minWidth,
+            6000.0,
+          );
       listView = SingleChildScrollView(
         scrollDirection: Axis.horizontal,
-        child: SizedBox(
-          width: contentWidth,
-          child: listView,
-        ),
+        child: SizedBox(width: contentWidth, child: listView),
       );
     }
 
@@ -565,23 +1020,23 @@ class _CodeLineRow extends StatelessWidget {
   final int lineNumber;
   final double gutterWidth;
   final String targetLine;
-  final String? mirrorLine;
-  final int typedLen;
+  final _LineDiffInfo diff;
   final int cursorCol;
   final Animation<double> cursorAnim;
   final TextStyle baseStyle;
   final bool wrapLines;
+  final bool showDiffDetails;
 
   const _CodeLineRow({
     required this.lineNumber,
     required this.gutterWidth,
     required this.targetLine,
-    required this.mirrorLine,
-    required this.typedLen,
+    required this.diff,
     required this.cursorCol,
     required this.cursorAnim,
     required this.baseStyle,
     required this.wrapLines,
+    required this.showDiffDetails,
   });
 
   @override
@@ -590,36 +1045,13 @@ class _CodeLineRow extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final hasCursor = cursorCol >= 0;
 
-    // Compare mirrorLine vs targetLine to detect matching vs overlapping/divergent spans.
-    var matchedLen = typedLen;
-    var overlapEnd = typedLen;
-    var hasMismatch = false;
-    final mirror = mirrorLine;
-    if (mirror != null) {
-      var common = 0;
-      final limit =
-          mirror.length < targetLine.length ? mirror.length : targetLine.length;
-      while (common < limit &&
-          mirror.codeUnitAt(common) == targetLine.codeUnitAt(common)) {
-        common++;
-      }
-      matchedLen = common;
-      if (mirror.length > common) {
-        hasMismatch = true;
-        overlapEnd =
-            mirror.length.clamp(common, targetLine.length);
-      } else {
-        overlapEnd = common;
-      }
-    }
-
     final rowBg = hasCursor
-        ? cs.primary.withValues(alpha: isDark ? 0.10 : 0.08)
+        ? cs.primary.withValues(alpha: isDark ? 0.10 : 0.07)
         : Colors.transparent;
 
     return Container(
       color: rowBg,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1.5),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -632,12 +1064,12 @@ class _CodeLineRow extends StatelessWidget {
                 fontSize: 11,
                 color: hasCursor
                     ? cs.primary
-                    : cs.onSurfaceVariant.withValues(alpha: 0.45),
+                    : cs.onSurfaceVariant.withValues(alpha: 0.42),
                 fontWeight: hasCursor ? FontWeight.w700 : FontWeight.w400,
               ),
             ),
           ),
-          const SizedBox(width: 12),
+          const SizedBox(width: 10),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -652,8 +1084,7 @@ class _CodeLineRow extends StatelessWidget {
                     children: _buildHighlightedSpans(
                       context: context,
                       line: targetLine,
-                      matchedLen: matchedLen,
-                      overlapEnd: overlapEnd,
+                      diff: diff,
                       cursorCol: cursorCol,
                       cursorAnim: cursorAnim,
                       baseStyle: baseStyle,
@@ -661,18 +1092,53 @@ class _CodeLineRow extends StatelessWidget {
                     ),
                   ),
                 ),
-                if (hasMismatch && mirror != null)
+                if (showDiffDetails &&
+                    diff.kind == _LineDiffKind.mismatch &&
+                    diff.mirrorLine != null)
                   Padding(
-                    padding: const EdgeInsets.only(top: 1, bottom: 2),
-                    child: Text(
-                      'mirror: $mirror',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: baseStyle.copyWith(
-                        fontSize: 11,
-                        color: cs.error,
-                        backgroundColor:
-                            cs.errorContainer.withValues(alpha: 0.35),
+                    padding: const EdgeInsets.only(top: 2, bottom: 2),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.errorContainer.withValues(alpha: 0.42),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        'editor: ${diff.mirrorLine}',
+                        maxLines: wrapLines ? 2 : 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: baseStyle.copyWith(
+                          fontSize: 11,
+                          color: cs.error,
+                        ),
+                      ),
+                    ),
+                  )
+                else if (showDiffDetails &&
+                    diff.kind == _LineDiffKind.ahead &&
+                    diff.mirrorLine != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2, bottom: 2),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.tertiaryContainer.withValues(alpha: 0.42),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        'extra: ${diff.mirrorLine!.substring(diff.matchedLen)}',
+                        maxLines: wrapLines ? 2 : 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: baseStyle.copyWith(
+                          fontSize: 11,
+                          color: cs.onTertiaryContainer,
+                        ),
                       ),
                     ),
                   ),
@@ -688,8 +1154,7 @@ class _CodeLineRow extends StatelessWidget {
 List<InlineSpan> _buildHighlightedSpans({
   required BuildContext context,
   required String line,
-  required int matchedLen,
-  required int overlapEnd,
+  required _LineDiffInfo diff,
   required int cursorCol,
   required Animation<double> cursorAnim,
   required TextStyle baseStyle,
@@ -704,13 +1169,12 @@ List<InlineSpan> _buildHighlightedSpans({
     if (text.isEmpty) return;
     final endOffset = startOffset + text.length;
 
-    // Split around matchedLen, overlapEnd, and cursor if needed.
     final cuts = <int>{startOffset, endOffset};
-    if (matchedLen > startOffset && matchedLen < endOffset) {
-      cuts.add(matchedLen);
+    if (diff.matchedLen > startOffset && diff.matchedLen < endOffset) {
+      cuts.add(diff.matchedLen);
     }
-    if (overlapEnd > startOffset && overlapEnd < endOffset) {
-      cuts.add(overlapEnd);
+    if (diff.diffEnd > startOffset && diff.diffEnd < endOffset) {
+      cuts.add(diff.diffEnd);
     }
     if (clampedCursor > startOffset && clampedCursor < endOffset) {
       cuts.add(clampedCursor);
@@ -726,11 +1190,13 @@ List<InlineSpan> _buildHighlightedSpans({
       final sub = text.substring(s - startOffset, e - startOffset);
       Color? bg;
       double alpha = 1.0;
-      if (e <= matchedLen) {
+      if (e <= diff.matchedLen) {
         bg = (isDark ? const Color(0xFF1F6F43) : const Color(0xFF2E7D32))
-            .withValues(alpha: isDark ? 0.28 : 0.14);
-      } else if (e <= overlapEnd) {
-        bg = cs.error.withValues(alpha: isDark ? 0.32 : 0.18);
+            .withValues(alpha: isDark ? 0.25 : 0.12);
+      } else if (e <= diff.diffEnd) {
+        bg = diff.kind == _LineDiffKind.whitespace
+            ? cs.tertiary.withValues(alpha: isDark ? 0.18 : 0.10)
+            : cs.error.withValues(alpha: isDark ? 0.30 : 0.16);
       } else {
         alpha = 0.45;
       }
@@ -766,17 +1232,11 @@ InlineSpan _cursorSpan(Color color, Animation<double> anim) {
     child: FadeTransition(
       opacity: Tween<double>(begin: 0.25, end: 1.0).animate(anim),
       child: Container(
-        width: 2.2,
+        width: 2.0,
         height: 17,
         decoration: BoxDecoration(
           color: color,
           borderRadius: BorderRadius.circular(1),
-          boxShadow: [
-            BoxShadow(
-              color: color.withValues(alpha: 0.55),
-              blurRadius: 4,
-            ),
-          ],
         ),
       ),
     ),
@@ -791,15 +1251,78 @@ class _CodeToken {
 }
 
 const _keywords = <String>{
-  'abstract', 'as', 'async', 'await', 'bool', 'break', 'case', 'catch',
-  'class', 'const', 'continue', 'def', 'default', 'defer', 'do', 'double',
-  'elif', 'else', 'enum', 'export', 'extends', 'false', 'final', 'finally',
-  'fn', 'for', 'from', 'fun', 'func', 'function', 'if', 'implements', 'import',
-  'in', 'int', 'interface', 'is', 'late', 'let', 'match', 'new', 'nil',
-  'none', 'None', 'null', 'override', 'package', 'private', 'protected',
-  'pub', 'public', 'raise', 'return', 'self', 'static', 'struct', 'super',
-  'switch', 'this', 'throw', 'true', 'True', 'False', 'try', 'type',
-  'typedef', 'val', 'var', 'void', 'while', 'with', 'yield',
+  'abstract',
+  'as',
+  'async',
+  'await',
+  'bool',
+  'break',
+  'case',
+  'catch',
+  'class',
+  'const',
+  'continue',
+  'def',
+  'default',
+  'defer',
+  'do',
+  'double',
+  'elif',
+  'else',
+  'enum',
+  'export',
+  'extends',
+  'false',
+  'final',
+  'finally',
+  'fn',
+  'for',
+  'from',
+  'fun',
+  'func',
+  'function',
+  'if',
+  'implements',
+  'import',
+  'in',
+  'int',
+  'interface',
+  'is',
+  'late',
+  'let',
+  'match',
+  'new',
+  'nil',
+  'none',
+  'None',
+  'null',
+  'override',
+  'package',
+  'private',
+  'protected',
+  'pub',
+  'public',
+  'raise',
+  'return',
+  'self',
+  'static',
+  'struct',
+  'super',
+  'switch',
+  'this',
+  'throw',
+  'true',
+  'True',
+  'False',
+  'try',
+  'type',
+  'typedef',
+  'val',
+  'var',
+  'void',
+  'while',
+  'with',
+  'yield',
 };
 
 final Map<String, List<_CodeToken>> _tokenLineCache = {};
@@ -823,14 +1346,12 @@ List<_CodeToken> _tokenizeLine(String line, bool isDark) {
   while (i < line.length) {
     final ch = line[i];
 
-    // Line comments
     if ((ch == '/' && i + 1 < line.length && line[i + 1] == '/') ||
         (ch == '#' && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t'))) {
       out.add(_CodeToken(line.substring(i), comment));
       break;
     }
 
-    // Strings
     if (ch == '\'' || ch == '"' || ch == '`') {
       final quote = ch;
       var j = i + 1;
@@ -850,11 +1371,13 @@ List<_CodeToken> _tokenizeLine(String line, bool isDark) {
       continue;
     }
 
-    // Numbers
     if (_isDigit(ch)) {
       var j = i + 1;
       while (j < line.length &&
-          (_isDigit(line[j]) || line[j] == '.' || line[j] == 'x' || line[j] == '_')) {
+          (_isDigit(line[j]) ||
+              line[j] == '.' ||
+              line[j] == 'x' ||
+              line[j] == '_')) {
         j++;
       }
       out.add(_CodeToken(line.substring(i, j), numColor));
@@ -862,7 +1385,6 @@ List<_CodeToken> _tokenizeLine(String line, bool isDark) {
       continue;
     }
 
-    // Identifiers / Keywords / Types
     if (_isIdentStart(ch)) {
       var j = i + 1;
       while (j < line.length && _isIdentPart(line[j])) {
@@ -872,14 +1394,13 @@ List<_CodeToken> _tokenizeLine(String line, bool isDark) {
       final color = _keywords.contains(word)
           ? kw
           : _isUpperAscii(word[0])
-              ? typeColor
-              : base;
+          ? typeColor
+          : base;
       out.add(_CodeToken(word, color));
       i = j;
       continue;
     }
 
-    // Punctuation or whitespace
     var j = i + 1;
     if (ch.trim().isNotEmpty) {
       while (j < line.length &&
